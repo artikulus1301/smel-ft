@@ -22,7 +22,7 @@ import torch
 import torch.linalg as LA
 import torch.nn.functional as F
 
-from .layer_runner import gated_residual, layer_forward, make_ctx, rmsnorm
+from .layer_runner import LayerWeights, gated_residual, layer_forward, make_ctx, rmsnorm
 
 
 @dataclass
@@ -355,6 +355,26 @@ def ara_layer_deltas(W, good_io, bad_io, rank, **kw):
     return out
 
 
+def _modified_layer(LW: LayerWeights, deltas):
+    """A shallow copy of a layer with the deltas added (never mutates the (possibly cached) source layer)."""
+    from .moe import BF16Experts, LayerExperts
+    if not deltas:
+        return LW
+    newW, new_ex = LW.W, LW.experts
+    for name, dv in deltas:
+        if name in LW.W:
+            if newW is LW.W:
+                newW = dict(LW.W)
+            w = LW.W[name]
+            newW[name] = w + dv.to(w.device, w.dtype)
+        elif name == "mlp.experts.down_proj" and hasattr(LW.experts.frozen, "down"):
+            fr = LW.experts.frozen
+            new_ex = LayerExperts(BF16Experts(fr.gate_up, fr.down + dv.to(fr.down.device, fr.down.dtype)),
+                                  LW.experts.sel_ids, LW.experts.sel_gate_up, LW.experts.sel_down,
+                                  group=LW.experts.group, act=LW.experts.act)
+    return LayerWeights(LW.idx, LW.ltype, newW, new_ex)
+
+
 @torch.no_grad()
 def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None):
     """Last-token logits for each prompt, optionally with decensor deltas applied per layer (deltas keyed
@@ -381,9 +401,7 @@ def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None):
             h = torch.cat([emb] * d.hc_count, dim=-1) if d.hc_count > 1 else emb
             ctx = make_ctx([ids.shape[0]], d, dev, torch.bfloat16, ids=ids)
             for l in range(d.n_layers):
-                LW = src.get(l)
-                for name, dv in per_layer.get(l, ()):
-                    LW.W[name] = LW.W[name] + dv.to(LW.W[name].dtype).to(dev)
+                LW = _modified_layer(src.get(l), per_layer.get(l, ()))
                 h = layer_forward(h, LW, d, ctx)
             hn = (gated_residual(h, mw, "hyper_connection_mixer", d, use_combine=False) if d.arch == "qwen4"
                   else rmsnorm(h, fn, d.eps, d.norm_plus_one))

@@ -41,6 +41,9 @@ All notable changes to this project are documented here. The format is based on
 
 - `save_tiny_checkpoint` now keeps integer/bool buffers exact; casting Qwen4's int64 PLE n-gram id buffers to bf16
   corrupted them.
+- Decensor delta evaluation now modifies a shallow copy of each streamed layer per prompt, so deltas are neither
+  accumulated across prompts nor lost when the streaming source evicts a layer (KL is exact). `scripts/decensor.py`
+  gains `--report-kl` (KL(base||decensored) on the prompts, two forwards, no generation).
 
 ## Notes
 

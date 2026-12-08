@@ -186,3 +186,16 @@ def test_forward_last_logits_and_kl(tmp_path):
     k = kl_divergence(base, new)
     print(f"KL(base||decensored) {k:.3e}")
     assert k > 0.0 and torch.isfinite(new).all()
+
+
+def test_forward_logits_no_delta_accumulation(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    p = _prompts(1, seed=9)[0]
+    l, name = 3, "self_attn.o_proj.weight"
+    delta = torch.randn_like(ck.get(ck.full_name(l, name)).float()) * 1e-2
+    d = {f"L{l:02d}.{name}": delta}
+    one = forward_last_logits(ck, [p], deltas=d)[0]
+    two = forward_last_logits(ck, [p, p], deltas=d)   # cached layer must get the delta once, not per prompt
+    assert torch.allclose(two[0], two[1], atol=1e-6)
+    assert torch.allclose(one, two[0], atol=1e-5)
