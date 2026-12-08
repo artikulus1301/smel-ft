@@ -84,12 +84,15 @@ def run_bottom(cfg, sets: dict, stop_layer: int, out_dir: str, save_at=(), stats
         log(f"resume from layer {start}")
     else:
         for name, (ts, idx) in sets.items():
-            H[name] = torch.zeros(int(ts.offsets[-1]), d.hidden, dtype=torch.bfloat16)
+            H[name] = torch.zeros(int(ts.offsets[-1]), d.residual_width, dtype=torch.bfloat16)
             rows = torch.from_numpy(mb_rows(ts, idx))
-            H[name][rows] = ck.embed(torch.from_numpy(ts.ids[rows.numpy()].astype(np.int64)))
+            e = ck.embed(torch.from_numpy(ts.ids[rows.numpy()].astype(np.int64)))
+            if d.hc_count > 1:                       # qwen4: the embedding is repeated over hc_count streams
+                e = torch.cat([e] * d.hc_count, dim=-1)
+            H[name][rows] = e
 
     def save_h(name, path):
-        hs = HiddenStore(path + ".tmp.npy", H[name].shape[0], d.hidden, mode="w+")
+        hs = HiddenStore(path + ".tmp.npy", H[name].shape[0], d.residual_width, mode="w+")
         hs.mm[:] = H[name].view(torch.uint16).numpy()
         hs.flush()
         del hs
@@ -121,7 +124,8 @@ def run_bottom(cfg, sets: dict, stop_layer: int, out_dir: str, save_at=(), stats
                 rows = mb_rows(ts, mb)
                 rows_t = torch.from_numpy(rows)
                 h = H[name][rows_t].cuda(non_blocking=True)
-                ctx = make_ctx([ts.lengths[i] for i in mb], d, "cuda", torch.bfloat16)
+                ctx = make_ctx([ts.lengths[i] for i in mb], d, "cuda", torch.bfloat16,
+                               ids=torch.from_numpy(ts.ids[rows].astype(np.int64)).cuda())
                 cb = None
                 if in_stats is not None:
                     m_all = torch.from_numpy(in_stats[rows]).cuda()
@@ -140,7 +144,12 @@ def run_bottom(cfg, sets: dict, stop_layer: int, out_dir: str, save_at=(), stats
                 save_h(name, snap(name))
             if stats is not None:
                 torch.save({n: s.state() for n, s in stats.items()}, os.path.join(out_dir, "stats.pt"))
-            json.dump({"stop_layer": stop_layer, "next_layer": l + 1, "sig": sig}, open(state_path, "w"))
+            # atomic and flushed: after a sudden power-off the old state survives instead of a file full of zeros
+            with open(state_path + ".tmp", "w") as f:
+                json.dump({"stop_layer": stop_layer, "next_layer": l + 1, "sig": sig}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(state_path + ".tmp", state_path)
         log(f"layer {l:2d} ({d.layer_types[l][:4]}): {dt:6.1f}s (wait/load {t_load:4.1f}s), {ntok/dt:8.0f} tok/s, "
             f"peak VRAM {torch.cuda.max_memory_allocated()/2**30:.2f} GB")
     if stop_layer in save_at:

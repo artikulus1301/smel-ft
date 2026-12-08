@@ -84,6 +84,60 @@ def build_tiny_gemma4(seed=0, dtype=torch.float32, device="cuda", **kw):
     return model.to(device=device, dtype=dtype).eval()
 
 
+def tiny_qwen4_config(n_layers=8, hidden=128, n_experts=16, top_k=4, vocab=512, hc_count=2, hc_lowrank=16,
+                      ple=True, indexer_budget=64, indexer_compress_ratio=2):
+    """Small Qwen4-Exp text model of the same class as Qwen4-35B-A3B: hyper-connections (hc_count residual
+    streams), Gated DeltaNet + Qwen Sparse Attention (QSA indexer), routed experts + shared expert and, optionally,
+    Per-Layer Embedding (PLE n-grams) on the second layer. Sizes are scaled down; the structure is identical."""
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    layer_types = ["linear_attention", "linear_attention", "linear_attention", "qwen_sparse_attention"] \
+        * (n_layers // 4)
+    if len(layer_types) < n_layers:
+        layer_types += ["linear_attention"] * (n_layers - len(layer_types))
+    ple_layer_ids = [2] if ple and n_layers >= 2 else []
+    return Qwen4ExpTextConfig(
+        vocab_size=vocab, hidden_size=hidden, num_hidden_layers=n_layers, layer_types=layer_types,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32,
+        linear_conv_kernel_dim=4, num_experts=n_experts, num_experts_per_tok=top_k, moe_intermediate_size=64,
+        shared_expert_intermediate_size=64, rms_norm_eps=1e-6, max_position_embeddings=4096,
+        hc_count=hc_count, hc_lowrank=hc_lowrank,
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=indexer_budget,
+        indexer_compress_ratio=indexer_compress_ratio,
+        ple_layer_ids=ple_layer_ids, ple_embed_dim=hidden, ple_conv_kernel_size=4, ngram_size=3,
+        heads_per_ngram=8, ngram_vocab_size_base=521, make_ngram_vocab_size_divisible_by=8,
+        split_ngram_parts=4, seed=1234, output_gate_type="sigmoid", norm_topk_prob=True,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25,
+                         "mrope_section": [3, 3, 2], "mrope_interleaved": True},
+        tie_word_embeddings=False, attention_bias=False, hidden_act="silu", initializer_range=0.02,
+        output_router_logits=False, pad_token_id=0, bos_token_id=2, eos_token_id=1,
+    )
+
+
+def build_tiny_qwen4(seed=0, dtype=torch.float32, device="cuda", **kw):
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    torch.manual_seed(seed)
+    cfg = tiny_qwen4_config(**kw)
+    cfg._attn_implementation = "sdpa"
+    model = Qwen4ExpForCausalLM(cfg)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            # non-trivial norms / gates so the tests exercise (1 + w), the group norms and the hyper-connection mixes
+            if n.endswith("norm.weight") or n.endswith("q_norm.weight") or n.endswith("k_norm.weight"):
+                p.normal_(0.0, 0.1)
+            elif n.endswith("hc_norm.weight"):
+                p.normal_(0.0, 0.1)
+            elif "input_mix_weight_down" in n or "input_mix_weight_up" in n or "block_inject_weight" in n:
+                p.normal_(0.0, 0.2)
+            elif n.endswith("mlp.gate.weight"):
+                p.normal_(0.0, 0.3)
+            elif "experts.gate_up_proj" in n or "experts.down_proj" in n:
+                p.normal_(0.0, 0.05)
+            elif "ele" in n and "value_proj" in n:
+                p.normal_(0.0, 0.1)
+    return model.to(device=device, dtype=dtype).eval()
+
+
 def save_tiny_checkpoint(model, out_dir, n_shards=3):
     """Save in the layout of the real VL checkpoint: model.language_model.* (+ lm_head unless tied), sharded."""
     os.makedirs(out_dir, exist_ok=True)
@@ -93,7 +147,11 @@ def save_tiny_checkpoint(model, out_dir, n_shards=3):
         if tied and k == "lm_head.weight":
             continue
         name = "model.language_model." + k[len("model."):] if k.startswith("model.") else k
-        sd[name] = v.detach().to("cpu", torch.bfloat16).contiguous()
+        # keep integer/bool buffers (e.g. Qwen4 PLE n-gram id buffers) exact; only float weights go to bf16
+        if v.is_floating_point():
+            sd[name] = v.detach().to("cpu", torch.bfloat16).contiguous()
+        else:
+            sd[name] = v.detach().to("cpu").contiguous()
     keys = sorted(sd)
     per = (len(keys) + n_shards - 1) // n_shards
     wm = {}
@@ -106,6 +164,12 @@ def save_tiny_checkpoint(model, out_dir, n_shards=3):
         json.dump({"metadata": {}, "weight_map": wm}, f)
     cfg = model.config.to_dict()
     with open(os.path.join(out_dir, "config.json"), "w") as f:
-        top = "gemma4" if cfg.get("model_type", "").startswith("gemma4") else "qwen3_5_moe"
+        top = cfg.get("model_type", "")
+        if top.startswith("gemma4"):
+            top = "gemma4"
+        elif top.startswith("qwen4"):
+            top = "qwen4_exp"
+        else:
+            top = "qwen3_5_moe"
         json.dump({"model_type": top, "text_config": cfg}, f, default=str)
     return out_dir

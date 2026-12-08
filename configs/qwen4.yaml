@@ -1,0 +1,73 @@
+# Qwen4-35B-A3B (Qwen4-Exp) profile. Same pipeline as default.yaml; the only differences are the model and the
+# data lengths. The Qwen Sparse Attention indexer is a no-op for sequences <= indexer_budget (2048), which is why
+# max_len stays at 2048 (the fast causal path). PLE (n-gram Per-Layer Embedding) runs inside layer 2 and is handled
+# by the layer runner; the ~41 GB n-gram embedding table is read per layer like the rest of the weights.
+paths:
+  model_dir: C:/smel_data/Qwen4-35B-A3B   # original bf16 safetensors (scripts/download.py)
+  work_dir: work_qwen4
+  tokenizer: null
+  domain_data: data/domain.jsonl
+  general_data: data/general.jsonl
+  artifacts: artifacts_qwen4
+  reports: reports_qwen4
+  logs: logs_qwen4
+  progress: logs_qwen4/progress.md
+
+llamacpp:
+  dir: null
+
+data:
+  think_in_loss: false
+  max_len: 2048             # must stay <= indexer_budget (2048) for the causal fast path
+  n_val: 30
+  n_eval: 50
+  general_eval_frac: 0.5
+  seed: 0
+
+probe:
+  mb_tokens: 8192
+  max_domain_tokens: 200000
+  max_general_tokens: 200000
+  cache_candidates: [16, 20, 24, 28, 30, 32]
+  state_every: 5
+
+select:
+  stats_view: resp
+  coverage: 0.7
+  divergence: kl
+  mass_p: 0.5
+  k_max: 12
+  L_override: null
+  vram_budget_gb: 7.0
+  ram_budget_gb: 12.0
+  pin_budget_gb: 9.0
+
+model:
+  quant_group: 64
+  expert_group: 32          # Qwen4 has 256 experts, top-8; keep the dequantized group small
+  lm_head_int8: true
+  dense_int8: false
+
+train:
+  r: 16
+  alpha: 32
+  dropout: 0.0
+  shared_lora: true
+  lr: 1.0e-4
+  weight_decay: 0.0
+  warmup_frac: 0.03
+  min_lr_frac: 0.0
+  epochs: 3
+  tokens_per_step: 8192
+  mb_tokens: 4096
+  grad_clip: 1.0
+  seed: 0
+  log_every: 1
+  val_every: 5
+  monitor_every: 5
+  monitor_tokens: 4096
+  monitor_drop_warn: 0.2
+  ckpt_every: 10
+  resident: auto
+  pin: true
+  ckpt_device: cuda

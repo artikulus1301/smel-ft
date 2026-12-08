@@ -17,7 +17,7 @@ import yaml
 from safetensors.torch import save_file
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from smel.layer_runner import LayerMajorRunner, make_ctx, rmsnorm  # noqa: E402
+from smel.layer_runner import LayerMajorRunner, gated_residual, make_ctx, rmsnorm  # noqa: E402
 from smel.loss import LMHead  # noqa: E402
 from smel.model_io import Checkpoint  # noqa: E402
 from smel.pack import pack_layer  # noqa: E402
@@ -29,7 +29,11 @@ from smel.stream import CheckpointSource, PackedSource  # noqa: E402
 
 def head_tensors(ck, int8=True):
     w = ck.get(ck.lm_head_name())
-    out = {"norm.weight": ck.get(ck.norm_name())}
+    out = {}
+    if ck.dims.arch == "qwen4":
+        out.update(ck.final_mixer())        # qwen4 has no final norm; the hyper-connection mixer collapses the streams
+    else:
+        out["norm.weight"] = ck.get(ck.norm_name())
     if int8:
         q = quantize_int8_rows(w.cuda())
         out["lm_head.q"], out["lm_head.scale"] = q["q"].cpu(), q["scale"].cpu()
@@ -42,12 +46,13 @@ def load_head(path, device="cuda", softcap=0.0):
     from safetensors import safe_open
     with safe_open(path, "pt") as f:
         t = {k: f.get_tensor(k) for k in f.keys()}
-    norm = t["norm.weight"].to(device)
+    norm = t["norm.weight"].to(device) if "norm.weight" in t else None
+    mixer = {k: v.to(device) for k, v in t.items() if k.startswith("hyper_connection_mixer.")} or None
     if "lm_head.q" in t:
         head = LMHead(int8={"q": t["lm_head.q"].to(device), "scale": t["lm_head.scale"].to(device)}, softcap=softcap)
     else:
         head = LMHead(weight=t["lm_head.weight"].to(device), softcap=softcap)
-    return norm, head
+    return norm, mixer, head
 
 
 def main():
@@ -101,7 +106,9 @@ def main():
     store = HiddenStore(os.path.join(cache, "h_domain.npy"))
     mbs = microbatches(ts, idx, cfg["train"]["mb_tokens"])
     res = {}
-    norm_w = ck.get(ck.norm_name()).cuda()
+    norm_w = ck.final_norm()
+    norm_w = norm_w.cuda() if norm_w is not None else None
+    mixer = {k: v.cuda() for k, v in (ck.final_mixer() or {}).items()} or None
     for name in ("bf16", "packed"):
         if name == "bf16":
             src = CheckpointSource(ck, "cuda")
@@ -112,15 +119,17 @@ def main():
                                       softcap=d.logit_softcap)
         else:
             src = PackedSource(out, d, layers, "cuda")
-            norm_w, head = load_head(os.path.join(out, "head.safetensors"), softcap=d.logit_softcap)
-        run = LayerMajorRunner(d, src, layers, None, norm_w, head)
+            norm_w, mixer, head = load_head(os.path.join(out, "head.safetensors"), softcap=d.logit_softcap)
+        run = LayerMajorRunner(d, src, layers, None, norm_w, head, final_mixer=mixer)
         hs = [store.read(mb_rows(ts, mb)).cuda() for mb in mbs]
         ctxs = [make_ctx([ts.lengths[i] for i in mb], d, "cuda", torch.bfloat16) for mb in mbs]
         tg = [torch.from_numpy(ts.tgt[mb_rows(ts, mb)].astype(np.int64)).cuda() for mb in mbs]
         denom = sum(int((t != -100).sum()) for t in tg)
         loss = run.eval_loss([h.clone() for h in hs], ctxs, tg, denom)
         hs, _ = run.forward(hs, ctxs)
-        res[name] = {"loss": loss, "h": torch.cat([rmsnorm(h, norm_w, d.eps, d.norm_plus_one) for h in hs]).float().cpu()}
+        head_repr = (lambda h: gated_residual(h, mixer, "hyper_connection_mixer", d, use_combine=False)) \
+            if d.arch == "qwen4" else (lambda h: rmsnorm(h, norm_w, d.eps, d.norm_plus_one))
+        res[name] = {"loss": loss, "h": torch.cat([head_repr(h) for h in hs]).float().cpu()}
         src.close()
     e_h = rel_err(res["packed"]["h"], res["bf16"]["h"])
     lb, lp = res["bf16"]["loss"], res["packed"]["loss"]

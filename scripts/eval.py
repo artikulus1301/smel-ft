@@ -44,7 +44,9 @@ def main():
         store = HiddenStore(os.path.join(work, f"cache_L{L}", f"h_{name}.npy"))
         mbs = microbatches(ts, ts.indices(split), cfg["train"]["mb_tokens"])
         sets[name] = (ts, store, mbs)
-    norm = ck.get(ck.norm_name()).cuda()
+    norm = ck.final_norm()
+    norm = norm.cuda() if norm is not None else None
+    mixer = {k: v.cuda() for k, v in (ck.final_mixer() or {}).items()} or None
     head = LMHead.from_weight(ck.get(ck.lm_head_name()).cuda(), int8=args.packed and cfg["model"]["lm_head_int8"],
                               softcap=d.logit_softcap)
     res = {}
@@ -53,7 +55,7 @@ def main():
             src = PackedSource(os.path.join(work, f"packed_L{L}"), d, layers, "cuda")
         else:
             src = CheckpointSource(ck, "cuda", selection=experts)
-        run = LayerMajorRunner(d, src, layers, lora if use_lora else None, norm, head)
+        run = LayerMajorRunner(d, src, layers, lora if use_lora else None, norm, head, final_mixer=mixer)
         hs, ctxs, tg, owner = [], [], [], []
         for name, (ts, store, mbs) in sets.items():
             for mb in mbs:

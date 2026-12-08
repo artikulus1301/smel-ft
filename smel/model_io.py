@@ -4,6 +4,9 @@ Supported architectures (`Dims.arch`):
   * qwen3_5_moe - Qwen3.5/3.6-MoE: Gated DeltaNet + gated full attention, 256 experts + shared expert.
   * gemma4      - Gemma 4 MoE (e.g. 26B-A4B): sliding-window + global attention, dense MLP in parallel with
                   128 experts.
+  * qwen4       - Qwen4-Exp MoE (e.g. Qwen4-35B-A3B): Gated DeltaNet + Qwen Sparse Attention (QSA indexer),
+                  hyper-connections (hc_count residual streams), optional Per-Layer Embedding (PLE n-grams),
+                  routed experts + shared expert.
 
 Tensor names of the checkpoint are mapped to one internal layout per layer: routed experts are always
 'mlp.experts.gate_up_proj' / 'mlp.experts.down_proj' (Gemma 4 stores them as 'experts.*'); everything else keeps
@@ -16,7 +19,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-ARCHS = ("qwen3_5_moe", "gemma4")
+ARCHS = ("qwen3_5_moe", "gemma4", "qwen4")
 
 
 @dataclass
@@ -55,6 +58,21 @@ class Dims:
     k_eq_v: bool = False        # global layers use the keys as values (no v_proj)
     logit_softcap: float = 0.0  # final logits = cap * tanh(logits / cap); 0 = off
     embed_scale: float = 1.0    # input embeddings are multiplied by this (Gemma: sqrt(hidden) rounded to bf16)
+    # qwen4 (Qwen4-Exp)
+    hc_count: int = 1           # number of residual streams (hyper-connections); residual width = hc_count * hidden
+    hc_lowrank: int = 0         # rank of the hyper-connection input mixer
+    output_gate_type: str = "silu"  # gated-norm activation of the linear attention (Qwen4: sigmoid)
+    indexer_n_heads: int = 0    # QSA token indexer (qwen_sparse_attention layers)
+    indexer_kv_heads: int = 0
+    indexer_head_dim: int = 0
+    indexer_budget: int = 0     # max selected tokens per query; if >= seq len the QSA reduces to causal attention
+    indexer_compress_ratio: int = 0
+    ple_layer_ids: list = field(default_factory=list)  # one-indexed layers with Per-Layer Embedding
+    ple_embed_dim: int = 0
+    ple_conv_kernel_size: int = 4
+    ngram_size: int = 3
+    heads_per_ngram: int = 8
+    eos_token_id: int = -1
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -64,6 +82,8 @@ class Dims:
         mt = cfg.get("model_type") or top.get("model_type", "")
         if mt.startswith("gemma4"):
             return cls._gemma4(cfg)
+        if mt.startswith("qwen4") or top.get("model_type", "").startswith("qwen4"):
+            return cls._qwen4(cfg)
         rope = cfg.get("rope_parameters") or {}
         prf = rope.get("partial_rotary_factor", cfg.get("partial_rotary_factor", 1.0))
         hd = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
@@ -115,8 +135,43 @@ class Dims:
             shared_inter=cfg["intermediate_size"],
         )
 
+    @classmethod
+    def _qwen4(cls, cfg: dict) -> "Dims":
+        rope = cfg.get("rope_parameters") or {}
+        prf = rope.get("partial_rotary_factor", cfg.get("partial_rotary_factor", 1.0))
+        hd = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
+        # the real checkpoint stores "full_attention" for the layers that actually use the QSA indexer
+        lt = ["qwen_sparse_attention" if t == "full_attention" else t for t in cfg["layer_types"]]
+        ple = sorted(set(cfg.get("ple_layer_ids") or []))
+        return cls(
+            arch="qwen4", hidden=cfg["hidden_size"], n_layers=cfg["num_hidden_layers"], layer_types=lt,
+            eps=cfg["rms_norm_eps"], vocab=cfg["vocab_size"],
+            n_heads=cfg["num_attention_heads"], n_kv=cfg["num_key_value_heads"], head_dim=hd,
+            rotary_dim=int(hd * prf), rope_theta=rope.get("rope_theta", cfg.get("rope_theta", 10000.0)),
+            lin_k_heads=cfg["linear_num_key_heads"], lin_v_heads=cfg["linear_num_value_heads"],
+            lin_k_dim=cfg["linear_key_head_dim"], lin_v_dim=cfg["linear_value_head_dim"],
+            conv_k=cfg["linear_conv_kernel_dim"],
+            n_experts=cfg["num_experts"], top_k=cfg["num_experts_per_tok"], moe_inter=cfg["moe_intermediate_size"],
+            shared_inter=cfg["shared_expert_intermediate_size"],
+            output_gate_type=cfg.get("output_gate_type") or cfg.get("hidden_act", "silu"),
+            hc_count=cfg.get("hc_count", 1), hc_lowrank=cfg.get("hc_lowrank", 0),
+            indexer_n_heads=cfg.get("indexer_n_heads") or 0, indexer_kv_heads=cfg.get("indexer_kv_heads") or 0,
+            indexer_head_dim=cfg.get("indexer_head_dim") or 0, indexer_budget=cfg.get("indexer_budget") or 0,
+            indexer_compress_ratio=cfg.get("indexer_compress_ratio") or 0,
+            ple_layer_ids=ple, ple_embed_dim=cfg.get("ple_embed_dim") or cfg["hidden_size"],
+            ple_conv_kernel_size=cfg.get("ple_conv_kernel_size", 4), ngram_size=cfg.get("ngram_size", 3),
+            heads_per_ngram=cfg.get("heads_per_ngram", 8),
+            eos_token_id=(cfg["eos_token_id"][0] if isinstance(cfg.get("eos_token_id"), list)
+                          else cfg.get("eos_token_id", -1)),
+        )
+
     def expert_params(self) -> int:
         return 3 * self.hidden * self.moe_inter
+
+    @property
+    def residual_width(self) -> int:
+        """Width of the residual stream between layers (qwen4: hc_count flattened streams; others: hidden)."""
+        return self.hidden * self.hc_count
 
 
 # internal layer-relative name -> checkpoint name, per architecture (only names that differ)
@@ -127,6 +182,8 @@ _RENAME = {
 SHARED_MLP = {
     "qwen3_5_moe": ("mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight",
                     "mlp.shared_expert.down_proj.weight"),
+    "qwen4": ("mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight",
+              "mlp.shared_expert.down_proj.weight"),
     "gemma4": ("mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"),
 }
 
@@ -258,6 +315,17 @@ class Checkpoint:
 
     def norm_name(self):
         return f"{self.prefix}norm.weight"
+
+    def final_norm(self):
+        """Final RMSNorm weight, or None for qwen4 (its output is collapsed by `final_mixer`, there is no norm)."""
+        return None if self.arch == "qwen4" else self.get(self.norm_name())
+
+    def final_mixer(self):
+        """Qwen4 `hyper_connection_mixer` weights (layer-relative keys with the `hyper_connection_mixer.` prefix)."""
+        if self.arch != "qwen4":
+            return None
+        p = f"{self.prefix}hyper_connection_mixer."
+        return {k[len(self.prefix):]: self.get(k) for k in self.weight_map if k.startswith(p)}
 
     def lm_head_name(self):
         return "lm_head.weight" if self.has("lm_head.weight") else self.embed_name()

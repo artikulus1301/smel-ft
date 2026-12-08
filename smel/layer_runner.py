@@ -65,6 +65,7 @@ class SeqCtx:
     cos_g: torch.Tensor | None = None
     sin_g: torch.Tensor | None = None
     sliding_mask: torch.Tensor | None = None
+    ids: torch.Tensor | None = None  # packed token ids (qwen4 PLE needs the raw ids)
 
     @property
     def T(self):
@@ -77,7 +78,7 @@ def _cos_sin(pos, inv_freq, dtype):
     return emb.cos().to(dtype), emb.sin().to(dtype)
 
 
-def make_ctx(lens, d: Dims, device, dtype) -> SeqCtx:
+def make_ctx(lens, d: Dims, device, dtype, ids=None) -> SeqCtx:
     lens = [int(x) for x in lens]
     cu = torch.tensor([0] + lens, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
     pos = torch.cat([torch.arange(n, device=device) for n in lens])
@@ -90,7 +91,7 @@ def make_ctx(lens, d: Dims, device, dtype) -> SeqCtx:
         seg = torch.repeat_interleave(torch.arange(len(lens), device=device), torch.tensor(lens, device=device))
         causal = torch.ones(T, T, dtype=torch.bool, device=device).tril_()
         mask = causal & (seg[:, None] == seg[None, :])
-    ctx = SeqCtx(lens, cu, pos, cos, sin, mask)
+    ctx = SeqCtx(lens, cu, pos, cos, sin, mask, ids=ids)
     if d.arch == "gemma4":
         # global layers: "proportional" RoPE - the first global_rotary_dim/2 frequencies use the full head dim in
         # the exponent, the rest are 0 (cos 1, sin 0: those dims are not rotated)
@@ -129,14 +130,15 @@ def add_rmsnorm(h, x, w, eps, plus_one=True):
     return s, rmsnorm(s, w, eps, plus_one)
 
 
-def gated_rmsnorm(x, z, w, eps):
-    if _norm.supported(x, w) and w is not None and z.dtype == x.dtype and z.shape == x.shape:
+def gated_rmsnorm(x, z, w, eps, act="silu"):
+    if act == "silu" and _norm.supported(x, w) and w is not None and z.dtype == x.dtype and z.shape == x.shape:
         return _norm.gated_rmsnorm(x, z, w, eps)
     dt = x.dtype
     xf = x.float()
     xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
     y = w * xf.to(dt)
-    return (y * F.silu(z.float())).to(dt)
+    gz = F.silu(z.float()) if act == "silu" else torch.sigmoid(z.float())
+    return (y * gz).to(dt)
 
 
 def _rotate_half(x):
@@ -209,7 +211,8 @@ def deltanet(x, W, d: Dims, ctx: SeqCtx):
         q = q.repeat_interleave(rep, dim=2)
         k = k.repeat_interleave(rep, dim=2)
     o = gated_delta_rule(q, k, v, g, beta, ctx.cu_seqlens, ctx.lens)
-    o = gated_rmsnorm(o.reshape(-1, d.lin_v_dim), z.reshape(-1, d.lin_v_dim), W[p + "norm.weight"], d.eps)
+    o = gated_rmsnorm(o.reshape(-1, d.lin_v_dim), z.reshape(-1, d.lin_v_dim), W[p + "norm.weight"], d.eps,
+                      d.output_gate_type)
     return F.linear(o.reshape(T, vd), W[p + "out_proj.weight"])
 
 
@@ -262,6 +265,132 @@ def layer_forward_gemma4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=Non
     return h * W["layer_scalar"]
 
 
+# ----------------------------------------------------------------------------------------------- qwen4 (Qwen4-Exp)
+def rmsnorm_grouped(x, w, eps, group_size):
+    """Qwen4 RMSNorm with per-group normalization (e.g. each hyper-connection stream of `hidden` values), then the
+    full-width (1 + w) scale. Mirrors Qwen4ExpTextRMSNorm(group_size=...)."""
+    dt = x.dtype
+    xf = x.float().unflatten(-1, (-1, group_size))
+    xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    xf = xf.flatten(-2)
+    return (xf * (1.0 + w.float())).to(dt)
+
+
+def gated_residual(hyper, W, prefix, d, use_combine=True):
+    """Qwen4 hyper-connection (GatedResidual): mix the hc_count residual streams into one width-`hidden` input and
+    (for the layer blocks) compute the per-stream injection weights.
+
+    Returns `mixed` (width hidden), or `(mixed, hyper, injection_weights)` where injection_weights is [T, hc_count]."""
+    hc = d.hc_count
+    normed = rmsnorm_grouped(hyper, W[prefix + ".hc_norm.weight"], d.eps, d.hidden)
+    mix = F.silu(F.linear(normed, W[prefix + ".input_mix_weight_down.weight"]) / hc)
+    mix = torch.sigmoid(F.linear(mix, W[prefix + ".input_mix_weight_up.weight"]))
+    mix = mix.unflatten(-1, (hc, d.hidden))
+    mixed = (mix * normed.unflatten(-1, (hc, d.hidden))).mean(dim=-2)
+    if not use_combine:
+        return mixed
+    injection = 2.0 * torch.sigmoid(F.linear(normed, W[prefix + ".block_inject_weight.weight"]) / hc)
+    return mixed, hyper, injection
+
+
+def _shift_right_ignore_eos(hist, shift, eos):
+    """Shift a 1-D token history right by `shift` inside each eos-delimited segment (Qwen4 n-gram context)."""
+    T = hist.shape[0]
+    positions = torch.arange(T, device=hist.device, dtype=torch.long)
+    eos_pos = torch.where(hist == eos, positions, torch.full_like(positions, -1))
+    prev_incl = torch.cummax(eos_pos, 0).values
+    prev_eos = torch.cat([eos_pos.new_full((1,), -1), prev_incl[:-1]])
+    pos_in_seg = positions - (prev_eos + 1)
+    src = positions - shift
+    shifted = hist.gather(0, src.clamp_min(0))
+    valid = (pos_in_seg >= shift) & (src >= 0)
+    return torch.where(valid, shifted, torch.full_like(hist, eos))
+
+
+def _ngram_embedding(ids, W, d: Dims):
+    """Concatenated hashed n-gram embeddings for one sequence: [T, ple_embed_dim]."""
+    p = "ple.ple_embedding."
+    ids = ids.to(torch.long)
+    T = ids.shape[0]
+    ng, heads, C = d.ngram_size, d.heads_per_ngram, d.ngram_size - 1
+    dev = ids.device
+    hist = torch.cat([torch.full((C,), d.eos_token_id, dtype=torch.long, device=dev), ids])
+    shifted = [_shift_right_ignore_eos(hist, s, d.eos_token_id) for s in range(ng)]
+    mult = W[p + "layer_multipliers"].to(torch.long)
+    sizes = W[p + "ngram_heads_vocab_sizes"].to(torch.long)
+    offs = W[p + "ngram_heads_offsets"].to(torch.long)
+    blocks = []
+    for ngram in range(2, ng + 1):
+        start, end = (ngram - 2) * heads, (ngram - 1) * heads
+        mixed = shifted[0] * mult[0]
+        for pos in range(1, ngram):
+            mixed = torch.bitwise_xor(mixed, shifted[pos] * mult[pos])
+        ngram_ids = torch.remainder(mixed.unsqueeze(-1), sizes[start:end].view(1, -1)) + offs[start:end].view(1, -1)
+        blocks.append(ngram_ids)
+    ngram_ids = torch.cat(blocks, dim=-1)[-T:]
+    return F.embedding(ngram_ids, W[p + "ngram_embedding.weight"]).flatten(-2)
+
+
+def _ple_short_conv(x, w, d: Dims):
+    """Qwen4 PLE dilated depthwise causal conv + SiLU over one sequence. x [T, C], w [C, 1, K]."""
+    T, C = x.shape
+    pad = (d.ple_conv_kernel_size - 1) * d.ngram_size
+    xt = F.pad(x.transpose(0, 1).unsqueeze(0), (pad, 0))
+    xt = F.conv1d(xt, w, groups=C, dilation=d.ngram_size)
+    return F.silu(xt).squeeze(0).transpose(0, 1)
+
+
+def _ple_one(hyper, ids, W, d: Dims):
+    p = "ple."
+    hc, H = d.hc_count, d.hidden
+    emb = _ngram_embedding(ids, W, d)
+    key = rmsnorm_grouped(F.linear(emb, W[p + "key_proj.weight"]), W[p + "norm_key.weight"], d.eps, H)
+    value = F.linear(emb, W[p + "value_proj.weight"])
+    query = rmsnorm_grouped(hyper, W[p + "norm_query.weight"], d.eps, H)
+    key, query = key.unflatten(-1, (hc, H)), query.unflatten(-1, (hc, H))
+    gate = (key * query).sum(-1, keepdim=True) / math.sqrt(H)
+    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+    gated = torch.sigmoid(gate) * value.unsqueeze(-2)
+    flat = gated.flatten(-2)
+    normed = rmsnorm_grouped(flat, W[p + "norm_conv.weight"], d.eps, H)
+    return flat + _ple_short_conv(normed, W[p + "conv1d.weight"], d)
+
+
+def _ple_packed(hyper, ids, W, d: Dims, ctx: SeqCtx):
+    """PLE output for a packed stream, resetting the n-gram context / conv at every sequence boundary."""
+    out = torch.empty_like(hyper)
+    s = 0
+    for n in ctx.lens:
+        out[s:s + n] = _ple_one(hyper[s:s + n], ids[s:s + n], W, d)
+        s += n
+    return out
+
+
+def layer_forward_qwen4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None):
+    """One Qwen4 decoder layer on the flattened hyper-connection residual h [T, hc_count * hidden].
+
+    The QSA indexer is skipped when every packed sequence is no longer than `indexer_budget` tokens (the indexer then
+    selects all visible tokens, so the layer is plain causal attention); longer inputs need the indexer."""
+    W = LW.W
+    if (LW.idx + 1) in d.ple_layer_ids:
+        if ctx.ids is None:
+            raise ValueError("qwen4 PLE layer needs ctx.ids (raw token ids)")
+        h = h + _ple_packed(h, ctx.ids, W, d, ctx)
+    if LW.ltype == "qwen_sparse_attention" and d.indexer_budget and max(ctx.lens) > d.indexer_budget:
+        raise NotImplementedError(
+            f"Qwen4 QSA indexer selection for sequences longer than indexer_budget={d.indexer_budget} is not "
+            f"implemented; got max length {max(ctx.lens)}")
+    mixed, hyper, inj = gated_residual(h, W, "attn_hyper_connection", d)
+    if LW.ltype == "linear_attention":
+        a = deltanet(mixed, W, d, ctx)
+    else:
+        a = attention(mixed, W, d, ctx)
+    h = hyper + (a.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
+    mixed, hyper, inj = gated_residual(h, W, "mlp_hyper_connection", d)
+    m = moe_forward(mixed, W, LW.experts, d.top_k, lora_layer, stats)
+    return hyper + (m.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
+
+
 class LayerWeights:
     """Device tensors of one decoder layer: dense part (dict, names relative to the layer) + routed experts."""
 
@@ -281,6 +410,8 @@ class LayerWeights:
 def layer_forward(h, LW: LayerWeights, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None):
     if d.arch == "gemma4":
         return layer_forward_gemma4(h, LW, d, ctx, lora_layer, stats)
+    if d.arch == "qwen4":
+        return layer_forward_qwen4(h, LW, d, ctx, lora_layer, stats)
     W = LW.W
     x = rmsnorm(h, W["input_layernorm.weight"], d.eps)
     if LW.ltype == "linear_attention":
@@ -301,11 +432,19 @@ class LayerMajorRunner:
     """
 
     def __init__(self, dims: Dims, source, layers, lora=None, final_norm=None, lm_head=None, ckpt_device=None,
-                 timer=None):
+                 timer=None, final_mixer=None):
         self.d, self.src, self.layers = dims, source, list(layers)
         self.lora, self.final_norm, self.lm_head = lora, final_norm, lm_head
+        self.final_mixer = final_mixer
         self.ckpt_device = ckpt_device
         self.timer = timer
+
+    def _head(self, h):
+        """Final transform before the LM head: qwen4 collapses the hyper-connection streams with the mixer (there is
+        no final norm); the other architectures apply the final RMSNorm."""
+        if self.d.arch == "qwen4":
+            return gated_residual(h, self.final_mixer, "hyper_connection_mixer", self.d, use_combine=False)
+        return rmsnorm(h, self.final_norm, self.d.eps, self.d.norm_plus_one)
 
     def _lora(self, l):
         return self.lora.get(l) if self.lora is not None else None
@@ -338,13 +477,13 @@ class LayerMajorRunner:
             if grad:
                 h = h.detach().requires_grad_(True)
                 with torch.enable_grad():
-                    hn = rmsnorm(h[rows], self.final_norm, self.d.eps, self.d.norm_plus_one)
+                    hn = self._head(h[rows])
                     loss = chunked_ce(hn, self.lm_head, t[rows], denom)
                     loss.backward()
                 grads.append(h.grad)
             else:
                 with torch.no_grad():
-                    hn = rmsnorm(h[rows], self.final_norm, self.d.eps, self.d.norm_plus_one)
+                    hn = self._head(h[rows])
                     loss = chunked_ce(hn, self.lm_head, t[rows], denom, need_grad=False)
             total += float(loss)
         return total, (grads if grad else None)

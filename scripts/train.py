@@ -99,14 +99,17 @@ def load_head(cfg, sel, ck):
     packed = os.path.join(cfg["paths"]["work_dir"], f"packed_L{sel['L']}", "head.safetensors")
     if os.path.exists(packed):
         t = load_file(packed)
-        norm = t["norm.weight"].cuda()
+        norm = t["norm.weight"].cuda() if "norm.weight" in t else None
+        mixer = {k: v.cuda() for k, v in t.items() if k.startswith("hyper_connection_mixer.")} or None
         if "lm_head.q" in t:
-            return norm, LMHead(int8={"q": t["lm_head.q"].cuda(), "scale": t["lm_head.scale"].cuda()},
-                                softcap=ck.dims.logit_softcap)
-        return norm, LMHead(weight=t["lm_head.weight"].cuda(), softcap=ck.dims.logit_softcap)
-    return ck.get(ck.norm_name()).cuda(), LMHead.from_weight(ck.get(ck.lm_head_name()).cuda(),
-                                                             int8=cfg["model"]["lm_head_int8"],
-                                                             softcap=ck.dims.logit_softcap)
+            return norm, mixer, LMHead(int8={"q": t["lm_head.q"].cuda(), "scale": t["lm_head.scale"].cuda()},
+                                       softcap=ck.dims.logit_softcap)
+        return norm, mixer, LMHead(weight=t["lm_head.weight"].cuda(), softcap=ck.dims.logit_softcap)
+    norm = ck.final_norm()
+    norm = norm.cuda() if norm is not None else None
+    mixer = {k: v.cuda() for k, v in (ck.final_mixer() or {}).items()} or None
+    return norm, mixer, LMHead.from_weight(ck.get(ck.lm_head_name()).cuda(), int8=cfg["model"]["lm_head_int8"],
+                                           softcap=ck.dims.logit_softcap)
 
 
 def monitor_share(runner, batch, experts):
@@ -169,12 +172,12 @@ def main():
     layers = list(range(L, d.n_layers))
     mode = sel["mode"] if tc["resident"] == "auto" else ("resident" if tc["resident"] else "stream_pinned")
     src = build_source(cfg, sel, d, ck, layers, mode, log)
-    norm_w, head = load_head(cfg, sel, ck)
+    norm_w, mixer, head = load_head(cfg, sel, ck)
     lora = BlockLoRA.build(experts, d.hidden, d.moe_inter, d.shared_inter, tc["r"], tc["alpha"],
                            shared=tc["shared_lora"]).cuda()
     n_params = sum(p.numel() for p in lora.parameters())
     runner = LayerMajorRunner(d, src, layers, lora, norm_w, head,
-                              ckpt_device=None if tc["ckpt_device"] == "cuda" else "cpu")
+                              ckpt_device=None if tc["ckpt_device"] == "cuda" else "cpu", final_mixer=mixer)
 
     ts = TokenSet.load(os.path.join(cfg["paths"]["work_dir"], "tokens_domain.npz"))
     store = HiddenStore(os.path.join(cfg["paths"]["work_dir"], f"cache_L{L}", "h_domain.npy"))
@@ -271,6 +274,8 @@ def main():
         if (s + 1) % tc["ckpt_every"] == 0 or s + 1 == end:
             torch.save({"lora": lora.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
                         "step": s + 1, "mon0": mon0}, ck_path + ".tmp")
+            with open(ck_path + ".tmp", "r+b") as f:   # survive a sudden power-off
+                os.fsync(f.fileno())
             os.replace(ck_path + ".tmp", ck_path)
     el = time.perf_counter() - t_run
     out = os.path.join(cfg["paths"]["artifacts"], f"adapter_{tag}")
