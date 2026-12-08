@@ -40,6 +40,9 @@ All notable changes to this project are documented here. The format is based on
   `Checkpoint.get_range`), with `PleHot.gather` (searchsorted + gather-on-miss fallback). `CheckpointSource(ple_hot=...)`
   skips streaming the full table and `run_bottom` builds/caches the store from all token sets. Tests:
   `tests/test_ple_hot.py` (parity with the full path, packing, save/load); docs in `docs/qwen4.md`.
+- **Qwen4 PLE key/value precompute.** `smel/ple_kv.py` computes the ids-only `key`/`value` per dialog/layer once
+  (`PleKV`, safetensors) and reuses them through `ctx.ple_kv`, skipping the re-hash and the key/value projections.
+  Tests: `tests/test_ple_kv.py` (exact parity on-the-fly vs precomputed, with/without hot rows, save/load).
 
 ### Fixed
 

@@ -56,7 +56,16 @@ The n-gram embedding table is enormous, so it is never read whole. `smel/ple_hot
 On a tiny corpus this reads ~8% of the table; the tests check exact parity with the full path (hits and misses),
 layer forward + packing, and save/load.
 
-## Tests (`tests/test_qwen4.py`, `tests/test_qwen4_extra.py`, `tests/test_ple_hot.py`)
+## PLE key/value precompute
+
+PLE's `key` and `value` depend only on the token ids (through the n-gram embedding); `query`, the gate and the conv
+depend on the hidden state. `smel/ple_kv.py` computes `key [N, hc*hidden]` and `value [N, hidden]` once per
+dialog/layer (sequence by sequence, so the n-gram context resets exactly as at runtime) and stores them (`PleKV`,
+safetensors). A consumer gathers the rows of its micro-batch and passes `ctx.ple_kv`; `_ple_packed` then skips the
+re-hash and the `key_proj`/`value_proj` GEMMs. The store pairs with the hot rows (no whole-table read). Tests:
+`tests/test_ple_kv.py` (exact parity with the on-the-fly path, with and without hot rows, save/load).
+
+## Tests (`tests/test_qwen4.py`, `tests/test_qwen4_extra.py`, `tests/test_ple_hot.py`, `tests/test_ple_kv.py`)
 
 Exactness against `transformers` on a tiny random model of the same class (fp32 unless noted):
 
@@ -79,5 +88,5 @@ Exactness against `transformers` on a tiny random model of the same class (fp32 
 - The QSA indexer selection for sequences longer than `indexer_budget` is not implemented (the fast path covers the
   2048-token training window). Step 2 ports the real indexer.
 - PLE-aware GGUF export of a decensored model is part of the export phase, not the layer support.
-- PLE key/value precompute (step 1) is not done yet: the PLE layer recomputes key/value from the hot embeddings each
-  pass; only the embedding lookup is optimized so far.
+- PLE key/value precompute (step 1) is implemented and tested (`smel/ple_kv.py`); the cross-stage wiring — eval and
+  the decensor trials loading the saved store so they reuse key/value across passes — is still to be done.

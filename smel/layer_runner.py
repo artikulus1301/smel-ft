@@ -67,6 +67,7 @@ class SeqCtx:
     sliding_mask: torch.Tensor | None = None
     ids: torch.Tensor | None = None  # packed token ids (qwen4 PLE needs the raw ids)
     ple_hot: object | None = None    # qwen4 PLE hot-rows store (compact n-gram table + checkpoint fallback on miss)
+    ple_kv: object | None = None     # qwen4 PLE precomputed (key [T, hc*hidden], value [T, hidden]) for the packed stream
 
     @property
     def T(self):
@@ -79,7 +80,7 @@ def _cos_sin(pos, inv_freq, dtype):
     return emb.cos().to(dtype), emb.sin().to(dtype)
 
 
-def make_ctx(lens, d: Dims, device, dtype, ids=None, ple_hot=None) -> SeqCtx:
+def make_ctx(lens, d: Dims, device, dtype, ids=None, ple_hot=None, ple_kv=None) -> SeqCtx:
     lens = [int(x) for x in lens]
     cu = torch.tensor([0] + lens, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
     pos = torch.cat([torch.arange(n, device=device) for n in lens])
@@ -92,7 +93,7 @@ def make_ctx(lens, d: Dims, device, dtype, ids=None, ple_hot=None) -> SeqCtx:
         seg = torch.repeat_interleave(torch.arange(len(lens), device=device), torch.tensor(lens, device=device))
         causal = torch.ones(T, T, dtype=torch.bool, device=device).tril_()
         mask = causal & (seg[:, None] == seg[None, :])
-    ctx = SeqCtx(lens, cu, pos, cos, sin, mask, ids=ids, ple_hot=ple_hot)
+    ctx = SeqCtx(lens, cu, pos, cos, sin, mask, ids=ids, ple_hot=ple_hot, ple_kv=ple_kv)
     if d.arch == "gemma4":
         # global layers: "proportional" RoPE - the first global_rotary_dim/2 frequencies use the full head dim in
         # the exponent, the rest are 0 (cos 1, sin 0: those dims are not rotated)
@@ -357,12 +358,21 @@ def _ple_short_conv(x, w, d: Dims):
     return F.silu(xt).squeeze(0).transpose(0, 1)
 
 
-def _ple_one(hyper, ids, W, d: Dims, hot=None):
+def _ple_key_value(ids, W, d: Dims, hot=None):
+    """PLE key/value that depend only on the token ids (not on the hidden state): key [T, hc*hidden], value [T, hidden].
+    This is the part that can be precomputed per dialog and reused across passes."""
+    p = "ple."
+    emb = _ngram_embedding(ids, W, d, hot)
+    key = rmsnorm_grouped(F.linear(emb, W[p + "key_proj.weight"]), W[p + "norm_key.weight"], d.eps, d.hidden)
+    value = F.linear(emb, W[p + "value_proj.weight"])
+    return key, value
+
+
+def _ple_one(hyper, ids, W, d: Dims, hot=None, key=None, value=None):
     p = "ple."
     hc, H = d.hc_count, d.hidden
-    emb = _ngram_embedding(ids, W, d, hot)
-    key = rmsnorm_grouped(F.linear(emb, W[p + "key_proj.weight"]), W[p + "norm_key.weight"], d.eps, H)
-    value = F.linear(emb, W[p + "value_proj.weight"])
+    if key is None:
+        key, value = _ple_key_value(ids, W, d, hot)
     query = rmsnorm_grouped(hyper, W[p + "norm_query.weight"], d.eps, H)
     key, query = key.unflatten(-1, (hc, H)), query.unflatten(-1, (hc, H))
     gate = (key * query).sum(-1, keepdim=True) / math.sqrt(H)
@@ -374,11 +384,15 @@ def _ple_one(hyper, ids, W, d: Dims, hot=None):
 
 
 def _ple_packed(hyper, ids, W, d: Dims, ctx: SeqCtx, hot=None):
-    """PLE output for a packed stream, resetting the n-gram context / conv at every sequence boundary."""
+    """PLE output for a packed stream, resetting the n-gram context / conv at every sequence boundary. Uses the
+    precomputed key/value from `ctx.ple_kv` when present (ids-only part reused across passes)."""
     out = torch.empty_like(hyper)
+    kv = getattr(ctx, "ple_kv", None)
     s = 0
     for n in ctx.lens:
-        out[s:s + n] = _ple_one(hyper[s:s + n], ids[s:s + n], W, d, hot)
+        key = kv[0][s:s + n].to(hyper.device) if kv is not None else None
+        value = kv[1][s:s + n].to(hyper.device) if kv is not None else None
+        out[s:s + n] = _ple_one(hyper[s:s + n], ids[s:s + n], W, d, hot, key, value)
         s += n
     return out
 
