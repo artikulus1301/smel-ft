@@ -52,6 +52,12 @@ All notable changes to this project are documented here. The format is based on
   128 parts / 160M rows in Qwen4-35B-A3B); `ple_table_parts` / `read_rows` map ids to parts so the hot-rows path reads
   only the corpus rows (~0.0005% for a short corpus). `scripts/check_qwen4_real.py` validates it and a real QSA layer
   on the real weights.
+- **Step 1 — PLE key/value reuse in the decensor.** `ple_kv_for_prompts` computes key/value once and
+  `forward_last_logits(ple_kv=...)` reuses it across the base/decensored passes; the decensor builds the hot rows
+  internally so it works on the real sharded table; `--report-kl` shares one cache. Test: `tests/test_ple_kv.py`.
+- **Step 2 — QSA chunked SDPA and determinism.** Chunked query SDPA (bitwise-identical to the full computation) is used
+  from the dispatcher (chunk 256); forward/backward determinism (`tests/test_qsa.py`) and LoRA gradients through the
+  QSA path vs autograd are tested.
 
 ### Fixed
 

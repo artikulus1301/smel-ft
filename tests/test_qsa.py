@@ -3,7 +3,7 @@ sequences must match separate runs."""
 import pytest
 import torch
 
-from smel.layer_runner import LayerWeights, gated_residual, layer_forward, make_ctx
+from smel.layer_runner import LayerWeights, gated_residual, layer_forward, make_ctx, qwen4_sparse_attention
 from smel.moe import BF16Experts, LayerExperts
 from smel.model_io import Dims
 from smel.tiny import build_tiny_qwen4
@@ -64,3 +64,42 @@ def test_qsa_packing_equals_separate(qsa):
     packed = seq_forward(qsa, [a, b])
     print("QSA packed vs separate max abs err", (packed - sep).abs().max().item())
     assert torch.allclose(packed, sep, atol=1e-4, rtol=1e-4)
+
+
+def _qsa_layer_inputs(qsa, n=20):
+    d, ls = layer_weights(qsa)
+    LW = ls[3]
+    ids = torch.randint(0, 512, (n,), generator=torch.Generator().manual_seed(2)).to(DEV)
+    x = torch.randn(n, d.hidden, device=DEV, dtype=torch.float32,
+                    generator=torch.Generator(device=DEV).manual_seed(3))
+    ctx = make_ctx([n], d, DEV, torch.float32, ids=ids)
+    return d, LW, x, ctx
+
+
+def test_qsa_chunked_matches_full(qsa):
+    d, LW, x, ctx = _qsa_layer_inputs(qsa, 20)           # 20 > budget 8
+    full = qwen4_sparse_attention(x, LW.W, d, ctx)
+    chunked = qwen4_sparse_attention(x, LW.W, d, ctx, chunk=7)
+    print("QSA chunked vs full max abs err", (full - chunked).abs().max().item())
+    assert torch.allclose(full, chunked, atol=1e-5, rtol=1e-5)
+
+
+def test_qsa_forward_bitwise_repeat(qsa):
+    d, LW, x, ctx = _qsa_layer_inputs(qsa, 20)
+    a = qwen4_sparse_attention(x, LW.W, d, ctx)
+    b = qwen4_sparse_attention(x, LW.W, d, ctx)
+    assert torch.equal(a, b)                              # deterministic selection + SDPA forward
+
+
+def test_qsa_backward_bitwise_repeat(qsa):
+    d, LW, x, ctx = _qsa_layer_inputs(qsa, 20)
+
+    def grad():
+        xx = x.clone().requires_grad_(True)
+        out = qwen4_sparse_attention(xx, LW.W, d, ctx)
+        out.sum().backward()
+        return xx.grad
+
+    g1, g2 = grad(), grad()
+    print("QSA backward repeat bitwise equal:", bool(torch.equal(g1, g2)))
+    assert torch.equal(g1, g2)

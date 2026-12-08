@@ -29,9 +29,9 @@ compress_ratio`), keeps those tokens plus the `< compress_ratio` tail, and runs 
 `max_len ≤ indexer_budget` the mask is exactly causal, so the fast path (tested earlier) is used; the indexer runs
 only for longer sequences (the training window stays ≤ 2048).
 
-The per-query block selection is a Python loop (O(seq² / compress_ratio)); it only runs for long inputs. A chunked
-gather+SDPA / FlexAttention variant and a bitwise-repeat-backward determinism test are follow-ups; LoRA gradients
-through the QSA path are tested against autograd.
+The per-query block selection is a Python loop (O(seq² / compress_ratio)); it only runs for long inputs. Chunked SDPA
+(bitwise-identical to the full computation) and backward determinism are tested, as are LoRA gradients through the
+QSA path vs autograd; a FlexAttention variant behind a flag is the remaining performance option.
 
 ## Code map
 
@@ -106,8 +106,8 @@ Exactness against `transformers` on a tiny random model of the same class (fp32 
 
 - The QSA indexer is implemented (block selection matches `transformers`) and a real QSA layer runs on the real weights
   (`scripts/check_qwen4_real.py`). The per-query selection is a Python loop used only for sequences longer than
-  `indexer_budget`; training keeps `max_len ≤ 2048` on the causal fast path. A chunked gather+SDPA / FlexAttention
-  variant and a bitwise-repeat-backward determinism test remain.
-- PLE-aware GGUF export of a decensored model is part of the export phase, not the layer support.
-- PLE key/value precompute (step 1) is implemented and tested (`smel/ple_kv.py`); the cross-stage wiring — eval and
-  the decensor trials loading the saved store so they reuse key/value across passes — is still to be done.
+  `indexer_budget`; training keeps `max_len ≤ 2048` on the causal fast path. Chunked SDPA (bitwise-identical) and
+  backward determinism are covered; a FlexAttention variant behind a flag remains a performance option.
+- PLE key/value precompute is wired into the decensor: `ple_kv_for_prompts` computes it once and both
+  `forward_last_logits` passes (base and decensored) share the cache; the decensor builds the hot rows internally, so
+  it works on the real sharded table. Persisting the store between stages for eval reuse is optional.

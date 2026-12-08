@@ -63,7 +63,7 @@ def _collapse(x: torch.Tensor, d) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _residuals_one(ck, d, src, ids, mixer):
+def _residuals_one(ck, d, src, ids, mixer, hot=None):
     """Per-layer residuals (collapsed) at the last token of one prompt: [n_layers+1, hidden] (Heretic indexing)."""
     dev = "cuda"
     dt = torch.bfloat16
@@ -73,6 +73,7 @@ def _residuals_one(ck, d, src, ids, mixer):
     ctx = make_ctx([ids.shape[0]], d, dev, dt, ids=ids)
     outs = []
     for l in range(d.n_layers):
+        ctx.ple_hot = hot.get(l) if hot else None
         h = layer_forward(h, src.get(l), d, ctx)
         outs.append(_collapse(h, d)[-1].float())
     if d.arch == "qwen4":
@@ -93,12 +94,16 @@ def collect_residual_means(ck, prompts, settings: Settings, mixer=None):
     d = ck.dims
     if mixer is None and d.arch == "qwen4":
         mixer = ck.final_mixer()
+    hot = None
+    if d.ple_layer_ids:
+        from .ple_hot import build_ple_hot
+        hot = build_ple_hot(ck, prompts, [i - 1 for i in d.ple_layer_ids])
     src = CheckpointSource(ck, "cuda")
     running = None
     n = 0
     try:
         for ids in prompts:
-            r = _residuals_one(ck, d, src, ids, mixer)
+            r = _residuals_one(ck, d, src, ids, mixer, hot)
             if settings.winsorization_quantile < 1.0:
                 abs_r = r.abs()
                 thr = torch.quantile(abs_r, settings.winsorization_quantile, dim=1, keepdim=True)
@@ -316,6 +321,10 @@ def collect_module_io(ck, prompts, components=("attn.o_proj", "mlp.shared_expert
     {expert_id: (input, output)} for the experts that the last token was routed to (fused bank)."""
     from .stream import CheckpointSource
     d = ck.dims
+    hot = None
+    if d.ple_layer_ids:
+        from .ple_hot import build_ple_hot
+        hot = build_ple_hot(ck, prompts, [i - 1 for i in d.ple_layer_ids])
     src = CheckpointSource(ck, "cuda")
     io = [{c: ([], []) for c in components} for _ in range(d.n_layers)]
     ex_io = [dict() for _ in range(d.n_layers)]
@@ -328,6 +337,7 @@ def collect_module_io(ck, prompts, components=("attn.o_proj", "mlp.shared_expert
             for l in range(d.n_layers):
                 cap = {}
                 LW = src.get(l)
+                ctx.ple_hot = hot.get(l) if hot else None
                 h = layer_forward(h, LW, d, ctx, cap=cap)
                 for c in components:
                     if c in cap:
@@ -405,9 +415,10 @@ def _modified_layer(LW: LayerWeights, deltas):
 
 
 @torch.no_grad()
-def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None):
+def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None, ple_kv=None, hot=None):
     """Last-token logits for each prompt, optionally with decensor deltas applied per layer (deltas keyed
-    `L{l}.{name}`). Layer-major; each layer's weights are read fresh so deltas never accumulate. Returns [P, V]."""
+    `L{l}.{name}`). Layer-major; each layer's weights are read fresh so deltas never accumulate. `ple_kv` (from
+    `ple_kv_for_prompts`) is reused across calls; `hot` is built from the prompts if omitted. Returns [P, V]."""
     from .stream import CheckpointSource
     d = ck.dims
     dev = "cuda"
@@ -417,6 +428,9 @@ def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None):
     wl = (lm_head if lm_head is not None else ck.get(ck.lm_head_name())).to(dev).float()
     fn = ck.final_norm()
     fn = fn.to(dev) if fn is not None else None
+    if hot is None and d.ple_layer_ids:
+        from .ple_hot import build_ple_hot
+        hot = build_ple_hot(ck, prompts, [i - 1 for i in d.ple_layer_ids])
     per_layer = {}
     for key, dv in (deltas or {}).items():
         head, name = key.split(".", 1)
@@ -424,12 +438,15 @@ def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None):
     src = CheckpointSource(ck, dev)
     outs = []
     try:
-        for ids in prompts:
+        for pi, ids in enumerate(prompts):
             ids = ids.to(dev)
             emb = ck.embed(ids.cpu()).to(dev)
             h = torch.cat([emb] * d.hc_count, dim=-1) if d.hc_count > 1 else emb
             ctx = make_ctx([ids.shape[0]], d, dev, torch.bfloat16, ids=ids)
             for l in range(d.n_layers):
+                ctx.ple_hot = hot.get(l) if hot else None
+                if ple_kv is not None and l in ple_kv:
+                    ctx.ple_kv = (ple_kv[l][0][pi].to(dev), ple_kv[l][1][pi].to(dev))
                 LW = _modified_layer(src.get(l), per_layer.get(l, ()))
                 h = layer_forward(h, LW, d, ctx)
             hn = (gated_residual(h, mw, "hyper_connection_mixer", d, use_combine=False) if d.arch == "qwen4"
@@ -438,6 +455,33 @@ def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None):
     finally:
         src.close()
     return torch.stack(outs)
+
+
+def ple_kv_for_prompts(ck, prompts, layer_ids=None, hot=None, device="cuda"):
+    """Precompute PLE key/value per prompt per PLE layer (ids-only part), for reuse across `forward_last_logits` calls.
+    Returns {layer: ([key_prompt], [value_prompt])}. With `hot` the sharded n-gram table is read row-wise only."""
+    from .layer_runner import _ple_key_value
+    d = ck.dims
+    p = "ple.ple_embedding."
+    if layer_ids is None:
+        layer_ids = [i - 1 for i in d.ple_layer_ids]
+    out = {}
+    for l in layer_ids:
+        W = {}
+        for n in ("ple.key_proj.weight", "ple.value_proj.weight", "ple.norm_key.weight",
+                  "ple.ple_embedding.layer_multipliers", "ple.ple_embedding.ngram_heads_vocab_sizes",
+                  "ple.ple_embedding.ngram_heads_offsets"):
+            W[n] = ck.get(ck.full_name(l, n)).to(device)
+        if hot is None:
+            W["ple.ple_embedding.ngram_embedding.weight"] = ck.get(
+                ck.full_name(l, "ple.ple_embedding.ngram_embedding.weight")).to(device)
+        keys, vals = [], []
+        for ids in prompts:
+            k, v = _ple_key_value(ids.to(device), W, d, hot.get(l) if hot else None)
+            keys.append(k.detach())
+            vals.append(v.detach())
+        out[l] = (keys, vals)
+    return out
 
 
 def kl_divergence(base_logits, new_logits, mask=None):

@@ -196,7 +196,7 @@ def attention(x, W, d: Dims, ctx: SeqCtx, cap=None):
     return out
 
 
-def qwen4_sparse_attention(x, W, d: Dims, ctx: SeqCtx, cap=None):
+def qwen4_sparse_attention(x, W, d: Dims, ctx: SeqCtx, cap=None, chunk=None):
     """Qwen Sparse Attention: the QSA indexer pools keys into `compress_ratio` blocks, scores the visible blocks
     (relu-sum of the index q·pooled, deterministic top-k), and attends only to the selected tokens plus the tail.
     For sequences <= indexer_budget every block is selected, i.e. this reduces to causal attention."""
@@ -246,7 +246,12 @@ def qwen4_sparse_attention(x, W, d: Dims, ctx: SeqCtx, cap=None):
             sel[gi, chosen] = True
         s += L
     mask = base & sel
-    o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=d.head_dim ** -0.5)
+    if chunk and chunk < T:                            # chunked SDPA: bound the per-block attention memory
+        parts = [F.scaled_dot_product_attention(q[:, :, a:a + chunk], k, v, attn_mask=mask[a:a + chunk],
+                                                scale=d.head_dim ** -0.5) for a in range(0, T, chunk)]
+        o = torch.cat(parts, dim=2)
+    else:
+        o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=d.head_dim ** -0.5)
     o = o.squeeze(0).transpose(0, 1).reshape(T, -1)
     o = o * torch.sigmoid(gate)
     out = F.linear(o, W[p + "o_proj.weight"])
@@ -470,7 +475,7 @@ def layer_forward_qwen4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None
     if LW.ltype == "linear_attention":
         a = deltanet(mixed, W, d, ctx, cap)
     elif d.indexer_budget and max(ctx.lens) > d.indexer_budget:
-        a = qwen4_sparse_attention(mixed, W, d, ctx, cap)
+        a = qwen4_sparse_attention(mixed, W, d, ctx, cap, chunk=256)
     else:
         a = attention(mixed, W, d, ctx, cap)
     h = hyper + (a.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)

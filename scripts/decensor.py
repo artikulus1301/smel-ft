@@ -23,7 +23,7 @@ from safetensors.torch import save_file
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from smel.decensor import (Settings, WeightDistribution, ara_layer_deltas, collect_module_io,  # noqa: E402
                            collect_residual_means, compute_directions, forward_last_logits, kl_divergence,
-                           layer_deltas, merge_deltas)
+                           layer_deltas, merge_deltas, ple_kv_for_prompts)
 from smel.model_io import Checkpoint  # noqa: E402
 from smel.pipeline import ROOT, append_progress, load_config, parse_overrides  # noqa: E402
 
@@ -122,8 +122,14 @@ def main():
            f"- good/bad prompts: {len(good)}/{len(bad)}; validate refusals on the exported GGUF (llama.cpp)")
     if args.report_kl:
         ev = good + bad
-        base = forward_last_logits(ck, ev)
-        dec = forward_last_logits(ck, ev, deltas=deltas)
+        hot = None
+        kv = None
+        if d.ple_layer_ids:
+            from smel.ple_hot import build_ple_hot
+            hot = build_ple_hot(ck, ev, [i - 1 for i in d.ple_layer_ids])
+            kv = ple_kv_for_prompts(ck, ev, hot=hot)          # computed once, reused by both passes below
+        base = forward_last_logits(ck, ev, ple_kv=kv, hot=hot)
+        dec = forward_last_logits(ck, ev, deltas=deltas, ple_kv=kv, hot=hot)
         msg += f"\n- KL(base||decensored) {kl_divergence(base, dec):.3e} on {len(ev)} prompts (no generation)"
     if args.merge_out:
         worst = merge_deltas(ck, deltas, args.merge_out, verify=args.verify)

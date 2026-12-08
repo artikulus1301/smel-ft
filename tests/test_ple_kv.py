@@ -1,5 +1,5 @@
 """Qwen4 PLE key/value precompute: computing key/value from the ids once and reusing them must reproduce the on-the-fly
-path exactly, with or without the hot-rows table."""
+path exactly, with or without the hot-rows table, and the reuse must survive through forward_last_logits."""
 import numpy as np
 import torch
 
@@ -60,3 +60,14 @@ def test_ple_kv_save_load(tmp_path):
     kv.save(p)
     back = PleKV.load(p, device="cpu")
     assert torch.equal(back.key, kv.key) and torch.equal(back.value, kv.value)
+
+
+def test_forward_logits_reuses_ple_kv(tmp_path):
+    from smel.decensor import forward_last_logits, ple_kv_for_prompts
+    ck, d, l, ts = _setup(tmp_path)
+    prompts = [torch.from_numpy(ts.ids[ts.offsets[i]:ts.offsets[i + 1]].astype("int64")).to(DEV)
+               for i in range(len(ts.lengths))]
+    base = forward_last_logits(ck, prompts)
+    kv = ple_kv_for_prompts(ck, prompts)                 # computed once, reused below
+    reused = forward_last_logits(ck, prompts, ple_kv=kv)
+    assert torch.equal(base, reused)
