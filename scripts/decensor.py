@@ -22,7 +22,7 @@ from safetensors.torch import save_file
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from smel.decensor import (Settings, WeightDistribution, collect_residual_means, compute_directions,  # noqa: E402
-                           layer_deltas)
+                           layer_deltas, merge_deltas)
 from smel.model_io import Checkpoint  # noqa: E402
 from smel.pipeline import ROOT, append_progress, load_config, parse_overrides  # noqa: E402
 
@@ -60,6 +60,8 @@ def main():
     ap.add_argument("--attn-weight", type=float, default=1.0)
     ap.add_argument("--mlp-weight", type=float, default=0.6)
     ap.add_argument("--max-tokens", type=int, default=256, help="truncate each prompt")
+    ap.add_argument("--merge-out", default=None, help="write a decensored model copy (W + delta) to this folder")
+    ap.add_argument("--verify", action="store_true", help="check the merged tensors against base + delta")
     args = ap.parse_args()
 
     cfg = load_config(args.config, parse_overrides(args.set))
@@ -103,6 +105,11 @@ def main():
     save_file(deltas, out)
     msg = (f"### decensor ({args.row_norm})\n- MPOA deltas for {len(deltas)} tensors -> {out}\n"
            f"- good/bad prompts: {len(good)}/{len(bad)}; validate refusals on the exported GGUF (llama.cpp)")
+    if args.merge_out:
+        worst = merge_deltas(ck, deltas, args.merge_out, verify=args.verify)
+        msg += f"\n- merged decensored model -> {args.merge_out}"
+        if worst is not None:
+            msg += f" (verify: max abs diff {worst:.2e})"
     print(msg)
     append_progress(cfg, msg)
 

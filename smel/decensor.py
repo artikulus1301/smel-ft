@@ -190,3 +190,166 @@ def apply_deltas(W: dict, deltas: dict, scale: float = 1.0):
     """Add the MPOA deltas to the layer weights in place (the LoRA delta is B@A, so W <- W + delta)."""
     for name, delta in deltas.items():
         W[name].add_(delta.to(W[name].dtype) * scale)
+
+
+def merge_deltas(ck, deltas: dict, out_dir: str, verify: bool = False):
+    """Write a decensored copy of the checkpoint: W <- W + delta for the changed tensors, hard-linking the untouched
+    shards (the original folder is never modified). Deltas are keyed `L{l}.{layer_relative_name}`. Returns the max abs
+    verification error (or None)."""
+    import json
+    import os
+    import shutil
+
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from .model_io import Checkpoint
+
+    changes = {}
+    for key, dv in deltas.items():
+        head, name = key.split(".", 1)
+        changes[ck.full_name(int(head[1:]), name)] = dv.float()
+
+    src = ck.dir
+    touched = sorted({ck.weight_map[n] for n in changes})
+    os.makedirs(out_dir, exist_ok=True)
+    for f in os.listdir(src):
+        sp, dp = os.path.join(src, f), os.path.join(out_dir, f)
+        if os.path.isdir(sp) or os.path.exists(dp):
+            continue
+        if f.endswith(".safetensors"):
+            if f in touched:
+                continue
+            os.link(sp, dp)                                  # unchanged shard: no extra space
+        else:
+            shutil.copy2(sp, dp)
+    for s in touched:
+        dp = os.path.join(out_dir, s)
+        with safe_open(os.path.join(src, s), "pt") as f:
+            meta, tensors = f.metadata(), {k: f.get_tensor(k) for k in f.keys()}
+        for name in list(tensors):
+            if name in changes:
+                t = tensors[name]
+                tensors[name] = (t.float() + changes[name]).to(t.dtype)
+        save_file(tensors, dp + ".tmp", metadata=meta or {"format": "pt"})
+        os.replace(dp + ".tmp", dp)
+        del tensors
+    json.dump({"base": src, "changed_tensors": sorted(changes), "rewritten_shards": touched},
+              open(os.path.join(out_dir, "decensor_merge.json"), "w"), indent=1)
+
+    if not verify:
+        return None
+    ck2 = Checkpoint(out_dir)
+    worst = 0.0
+    for name, d in changes.items():
+        worst = max(worst, float((ck2.get(name).float() - (ck.get(name).float() + d)).abs().max()))
+    return worst
+
+
+# ----------------------------------------------------------------------------------------------- ARA
+def mean_distances_to_knn(a: torch.Tensor, b: torch.Tensor, k: int) -> torch.Tensor:
+    distances = torch.cdist(a, b)
+    nearest, _ = distances.topk(k, dim=1, largest=False)
+    return nearest.mean(1)
+
+
+def ara_loss(good_output, bad_output, new_good_output, new_bad_output, preserve_good_behavior_weight,
+             steer_bad_behavior_weight, overcorrect_relative_weight, neighbor_count):
+    """Arbitrary-Rank Ablation objective (Weidmann 2026): keep good outputs, pull bad outputs towards the good ones
+    and away from their own (overcorrection)."""
+    preserve = ((new_good_output - good_output) ** 2).mean()
+    steer = (mean_distances_to_knn(new_bad_output, good_output, neighbor_count).mean()
+             + overcorrect_relative_weight * -mean_distances_to_knn(new_bad_output, bad_output, neighbor_count).mean())
+    return preserve_good_behavior_weight * preserve + steer_bad_behavior_weight * steer
+
+
+def ara_optimize(W, good_input, good_output, bad_input, bad_output, rank, n_steps=5, learning_rate=1.0, max_iter=20,
+                 history_size=10, preserve_good_behavior_weight=1.0, steer_bad_behavior_weight=1.0,
+                 overcorrect_relative_weight=0.0, neighbor_count=1, preserve_row_magnitudes=True, seed=0):
+    """Optimize a rank-`rank` LoRA (A, B) for one module from cached module I/O, exactly as Heretic's ARA: only the
+    low-rank term is recomputed per step; row magnitudes are preserved by rescaling the outputs. Returns (A, B)."""
+    from torch.optim import LBFGS
+
+    W_base = W.float()
+    row_norms = LA.vector_norm(W_base, dim=1, keepdim=True).detach()
+    good_input, bad_input = good_input.float(), bad_input.float()
+    good_output, bad_output = good_output.float(), bad_output.float()
+    good_product, bad_product = good_input @ W_base.T, bad_input @ W_base.T
+
+    A = torch.empty((rank, W_base.shape[1]))
+    torch.nn.init.kaiming_uniform_(A, a=math.sqrt(5), generator=torch.Generator().manual_seed(seed))
+    A = A.requires_grad_(True)
+    B = torch.zeros((W_base.shape[0], rank), requires_grad=True)
+
+    def objective():
+        new_good = good_product + (good_input @ A.T) @ B.T
+        new_bad = bad_product + (bad_input @ A.T) @ B.T
+        if preserve_row_magnitudes:
+            scale = row_norms.squeeze(1) / LA.vector_norm(W_base + (B @ A), dim=1)
+            new_good, new_bad = new_good * scale, new_bad * scale
+        return ara_loss(good_output, bad_output, new_good, new_bad, preserve_good_behavior_weight,
+                        steer_bad_behavior_weight, overcorrect_relative_weight, neighbor_count)
+
+    optimizer = LBFGS([A, B], lr=learning_rate, max_iter=max_iter, history_size=history_size,
+                      line_search_fn="strong_wolfe")
+
+    def closure():
+        optimizer.zero_grad()
+        loss = objective()
+        loss.backward()
+        return loss
+
+    for _ in range(n_steps):
+        optimizer.step(closure)
+    optimizer.zero_grad(set_to_none=True)
+    return A.detach(), B.detach()
+
+
+_ARA_WEIGHT = {"attn.o_proj": ("self_attn.o_proj.weight", "linear_attn.out_proj.weight"),
+               "mlp.shared_expert.down_proj": ("mlp.shared_expert.down_proj.weight",)}
+
+
+def collect_module_io(ck, prompts, components=("attn.o_proj", "mlp.shared_expert.down_proj")):
+    """Per-prompt module I/O at the last token, layer by layer (for ARA). Returns a list per layer of
+    {component: (input [P, in], output [P, out])} float32. Only o_proj / shared down_proj are captured (the fused
+    experts are not)."""
+    from .stream import CheckpointSource
+    d = ck.dims
+    src = CheckpointSource(ck, "cuda")
+    io = [{c: ([], []) for c in components} for _ in range(d.n_layers)]
+    try:
+        for ids in prompts:
+            ids = ids.to("cuda")
+            emb = ck.embed(ids.cpu()).to("cuda")
+            h = torch.cat([emb] * d.hc_count, dim=-1) if d.hc_count > 1 else emb
+            ctx = make_ctx([ids.shape[0]], d, "cuda", torch.bfloat16, ids=ids)
+            for l in range(d.n_layers):
+                cap = {}
+                h = layer_forward(h, src.get(l), d, ctx, cap=cap)
+                for c in components:
+                    if c in cap:
+                        i, o = cap[c]
+                        io[l][c][0].append(i[-1].float().cpu())
+                        io[l][c][1].append(o[-1].float().cpu())
+    finally:
+        src.close()
+    out = []
+    for l in range(d.n_layers):
+        ld = {c: (torch.stack(ins), torch.stack(outs)) for c, (ins, outs) in io[l].items() if ins}
+        out.append(ld)
+    return out
+
+
+def ara_layer_deltas(W, good_io, bad_io, rank, **kw):
+    """ARA deltas (B@A) for one layer from its captured good/bad module I/O. Keys are layer-relative weight names."""
+    out = {}
+    for comp, (gin, gout) in good_io.items():
+        if comp not in bad_io:
+            continue
+        name = next((n for n in _ARA_WEIGHT[comp] if n in W), None)
+        if name is None or W[name].dim() != 2:
+            continue
+        bin_, bout = bad_io[comp]
+        A, B = ara_optimize(W[name], gin, gout, bin_, bout, rank, **kw)
+        out[name] = (B @ A).float()
+    return out

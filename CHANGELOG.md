@@ -26,6 +26,12 @@ All notable changes to this project are documented here. The format is based on
     `mpoa_delta_2d` / `mpoa_delta_experts` (`none` / `pre` / `full` with low-rank SVD), `layer_deltas` and the
     `WeightDistribution` schedule.
   - `tests/test_decensor.py`: direction-zeroing, residual means vs transformers, target mapping, delta application.
+- **Streaming decensor: merge and ARA.**
+  - `merge_deltas` writes a decensored model copy (`W + delta`, shard-aware, unchanged shards are hard-linked);
+    `scripts/decensor.py --merge-out/--verify`.
+  - ARA: `ara_loss` / `ara_optimize` (L-BFGS with strong-Wolfe line search, row-magnitude preservation) and the
+    streaming module I/O collection (`collect_module_io` for `o_proj` / `out_proj` and the shared down projection)
+    with `ara_layer_deltas`.
 - `data`: tool schemas (`tools`) are passed through the chat template in `encode_chat`.
 
 ### Fixed

@@ -194,8 +194,13 @@ def mlp_lora(x, w_gate, w_up, w_down, lora, act_name="silu", w_gate_up=None):
     return lora_linear(act(g, act_name) * u, w_down, A("down"), B("down"), s)
 
 
-def shared_mlp(x, W, lora):
+def shared_mlp(x, W, lora, cap=None):
     pre = "mlp.shared_expert."
+    if cap is not None:
+        mid = act(F.linear(x, W[pre + "gate_proj.weight"]), "silu") * F.linear(x, W[pre + "up_proj.weight"])
+        down = F.linear(mid, W[pre + "down_proj.weight"])
+        cap["mlp.shared_expert.down_proj"] = (mid, down)
+        return down * torch.sigmoid(F.linear(x, W["mlp.shared_expert_gate.weight"]))
     y = mlp_lora(x, W[pre + "gate_proj.weight"], W[pre + "up_proj.weight"], W[pre + "down_proj.weight"], lora,
                  w_gate_up=W.get(pre + "gate_up_proj.weight"))
     return y * torch.sigmoid(F.linear(x, W["mlp.shared_expert_gate.weight"]))
@@ -252,7 +257,7 @@ def routed_experts(x2d, topv, topi, ex: LayerExperts, lora=None):
     return (y.float() * topv.float().unsqueeze(-1)).sum(1).to(x2d.dtype)
 
 
-def moe_forward(x2d, W, ex: LayerExperts, top_k: int, lora_layer=None, stats=None):
+def moe_forward(x2d, W, ex: LayerExperts, top_k: int, lora_layer=None, stats=None, cap=None):
     """x2d [N, H] (already post-attention-normed). W holds router / shared expert tensors of the layer."""
     probs, topv, topi = route(x2d, W["mlp.gate.weight"], top_k)
     if stats is not None:
@@ -260,4 +265,4 @@ def moe_forward(x2d, W, ex: LayerExperts, top_k: int, lora_layer=None, stats=Non
     lora_ex = lora_layer.experts if lora_layer is not None else None
     lora_sh = lora_layer.shared if lora_layer is not None else None
     routed = routed_experts(x2d, topv, topi, ex, lora_ex)
-    return routed + shared_mlp(x2d, W, lora_sh)
+    return routed + shared_mlp(x2d, W, lora_sh, cap)

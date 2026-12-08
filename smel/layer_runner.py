@@ -167,7 +167,7 @@ def causal_conv_silu(x, w, pos):
     return F.silu(out).to(x.dtype)
 
 
-def attention(x, W, d: Dims, ctx: SeqCtx):
+def attention(x, W, d: Dims, ctx: SeqCtx, cap=None):
     T = x.shape[0]
     p = "self_attn."
     qg = F.linear(x, W[p + "q_proj.weight"]).view(T, d.n_heads, 2 * d.head_dim)
@@ -188,10 +188,13 @@ def attention(x, W, d: Dims, ctx: SeqCtx):
         o = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx.attn_mask, scale=d.head_dim ** -0.5)
     o = o.squeeze(0).transpose(0, 1).reshape(T, -1)
     o = o * torch.sigmoid(gate)
-    return F.linear(o, W[p + "o_proj.weight"])
+    out = F.linear(o, W[p + "o_proj.weight"])
+    if cap is not None:
+        cap["attn.o_proj"] = (o, out)
+    return out
 
 
-def deltanet(x, W, d: Dims, ctx: SeqCtx):
+def deltanet(x, W, d: Dims, ctx: SeqCtx, cap=None):
     T = x.shape[0]
     p = "linear_attn."
     kd, vd = d.lin_k_heads * d.lin_k_dim, d.lin_v_heads * d.lin_v_dim
@@ -213,7 +216,11 @@ def deltanet(x, W, d: Dims, ctx: SeqCtx):
     o = gated_delta_rule(q, k, v, g, beta, ctx.cu_seqlens, ctx.lens)
     o = gated_rmsnorm(o.reshape(-1, d.lin_v_dim), z.reshape(-1, d.lin_v_dim), W[p + "norm.weight"], d.eps,
                       d.output_gate_type)
-    return F.linear(o.reshape(T, vd), W[p + "out_proj.weight"])
+    o = o.reshape(T, vd)
+    out = F.linear(o, W[p + "out_proj.weight"])
+    if cap is not None:
+        cap["attn.o_proj"] = (o, out)
+    return out
 
 
 def attention_gemma4(x, W, d: Dims, ctx: SeqCtx, is_global: bool):
@@ -366,7 +373,7 @@ def _ple_packed(hyper, ids, W, d: Dims, ctx: SeqCtx):
     return out
 
 
-def layer_forward_qwen4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None):
+def layer_forward_qwen4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None, cap=None):
     """One Qwen4 decoder layer on the flattened hyper-connection residual h [T, hc_count * hidden].
 
     The QSA indexer is skipped when every packed sequence is no longer than `indexer_budget` tokens (the indexer then
@@ -382,12 +389,12 @@ def layer_forward_qwen4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None
             f"implemented; got max length {max(ctx.lens)}")
     mixed, hyper, inj = gated_residual(h, W, "attn_hyper_connection", d)
     if LW.ltype == "linear_attention":
-        a = deltanet(mixed, W, d, ctx)
+        a = deltanet(mixed, W, d, ctx, cap)
     else:
-        a = attention(mixed, W, d, ctx)
+        a = attention(mixed, W, d, ctx, cap)
     h = hyper + (a.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
     mixed, hyper, inj = gated_residual(h, W, "mlp_hyper_connection", d)
-    m = moe_forward(mixed, W, LW.experts, d.top_k, lora_layer, stats)
+    m = moe_forward(mixed, W, LW.experts, d.top_k, lora_layer, stats, cap)
     return hyper + (m.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
 
 
@@ -407,19 +414,19 @@ class LayerWeights:
         self.idx, self.ltype, self.W, self.experts = idx, ltype, W, experts
 
 
-def layer_forward(h, LW: LayerWeights, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None):
+def layer_forward(h, LW: LayerWeights, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None, cap=None):
     if d.arch == "gemma4":
         return layer_forward_gemma4(h, LW, d, ctx, lora_layer, stats)
     if d.arch == "qwen4":
-        return layer_forward_qwen4(h, LW, d, ctx, lora_layer, stats)
+        return layer_forward_qwen4(h, LW, d, ctx, lora_layer, stats, cap)
     W = LW.W
     x = rmsnorm(h, W["input_layernorm.weight"], d.eps)
     if LW.ltype == "linear_attention":
-        x = deltanet(x, W, d, ctx)
+        x = deltanet(x, W, d, ctx, cap)
     else:
-        x = attention(x, W, d, ctx)
+        x = attention(x, W, d, ctx, cap)
     h, x = add_rmsnorm(h, x, W["post_attention_layernorm.weight"], d.eps)
-    return h + moe_forward(x, W, LW.experts, d.top_k, lora_layer, stats)
+    return h + moe_forward(x, W, LW.experts, d.top_k, lora_layer, stats, cap)
 
 
 # ----------------------------------------------------------------------------------------------- layer-major runner

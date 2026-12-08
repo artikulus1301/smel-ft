@@ -2,8 +2,9 @@
 import torch
 import torch.nn.functional as F
 
-from smel.decensor import (Settings, WeightDistribution, apply_deltas, collect_residual_means, compute_directions,
-                           layer_deltas, mpoa_delta_2d)
+from smel.decensor import (Settings, WeightDistribution, apply_deltas, ara_layer_deltas, ara_loss, ara_optimize,
+                           collect_module_io, collect_residual_means, compute_directions, layer_deltas, merge_deltas,
+                           mpoa_delta_2d)
 from smel.model_io import Checkpoint, Dims
 from smel.tiny import build_tiny_model, build_tiny_qwen4, save_tiny_checkpoint
 
@@ -109,3 +110,64 @@ def test_apply_deltas_zeroes_attn_direction(tmp_path):
     after = (v @ W["self_attn.o_proj.weight"].float()).abs().max().item()
     print(f"attn direction projection: before {before:.4f} after {after:.2e}")
     assert after < 1e-4 * max(before, 1.0)
+
+
+def test_merge_deltas_qwen4(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    l, name = 3, "self_attn.o_proj.weight"
+    full = ck.full_name(l, name)
+    delta = torch.randn_like(ck.get(full).float()) * 1e-3
+    worst = merge_deltas(ck, {f"L{l:02d}.{name}": delta}, str(tmp_path / "merged"), verify=True)
+    ck2 = Checkpoint(str(tmp_path / "merged"))
+    got = ck2.get(full).float()
+    want = ck.get(full).float() + delta
+    print(f"merge verify max abs diff {worst:.2e}")
+    assert worst is not None and worst < 1e-3
+    assert (got - want).abs().max().item() < 1e-3
+    # an untouched tensor stays byte-identical
+    other = ck.full_name(5, "mlp.shared_expert.down_proj.weight")
+    assert torch.equal(ck2.get(other), ck.get(other))
+
+
+def test_ara_reduces_loss():
+    torch.manual_seed(0)
+    out_f, in_f, P, r = 24, 16, 8, 4
+    W = torch.randn(out_f, in_f) * 0.3
+    gi, bi = torch.randn(P, in_f), torch.randn(P, in_f)
+    go, bo = gi @ W.T, bi @ W.T
+
+    def loss(A, B):
+        ng = go + (gi @ A.T) @ B.T
+        nb = bo + (bi @ A.T) @ B.T
+        return ara_loss(go, bo, ng, nb, 1.0, 1.0, 0.0, 1)
+
+    init = loss(torch.zeros(r, in_f), torch.zeros(out_f, r)).item()
+    A, B = ara_optimize(W, gi, go, bi, bo, r, n_steps=10, preserve_row_magnitudes=False)
+    final = loss(A, B).item()
+    print(f"ARA loss {init:.4f} -> {final:.4f}")
+    assert final < init
+
+
+def test_collect_module_io_qwen4(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    io = collect_module_io(ck, _prompts(3, seed=5))
+    W = ck.layer(3)["self_attn.o_proj.weight"].float()
+    gin, gout = io[3]["attn.o_proj"]
+    assert gin.shape[0] == 3 and gout.shape == (3, W.shape[0])
+    err = (gout - gin @ W.T).abs().max().item()   # captured output is exactly input @ W.T
+    print("o_proj I/O self-consistency", err)
+    assert err < 1e-2
+
+
+def test_ara_layer_deltas_qwen4(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    good = collect_module_io(ck, _prompts(3, seed=6))
+    bad = collect_module_io(ck, _prompts(3, seed=7))
+    W = ck.layer(3)
+    deltas = ara_layer_deltas(W, good[3], bad[3], rank=4, n_steps=3)
+    assert "self_attn.o_proj.weight" in deltas
+    assert deltas["self_attn.o_proj.weight"].shape == W["self_attn.o_proj.weight"].shape
+    assert torch.isfinite(deltas["self_attn.o_proj.weight"]).all()
