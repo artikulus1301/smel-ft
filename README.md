@@ -218,7 +218,8 @@ ui/         web UI: server.py (standard library), index.html (pipeline), chat.ht
 tests/      equivalence tests against transformers on tiny random models of both classes, mixed-experts GGUF layout
 examples/   persona_eval: generation, automatic metrics, blind pairwise judges (reference answers; identical contexts)
 inference/  mixed-precision experts: llama.cpp patch and how-to
-docs/       results of the reference experiments
+docs/       results of the reference experiments; [qwen4.md](docs/qwen4.md) (Qwen4-Exp support),
+            [decensor.md](docs/decensor.md) (streaming MPOA / ARA)
 ```
 
 ## License

@@ -47,5 +47,7 @@ All notable changes to this project are documented here. The format is based on
 
 ## Notes
 
+- Docs: [docs/qwen4.md](docs/qwen4.md) (Qwen4-Exp support and tests), [docs/decensor.md](docs/decensor.md)
+  (streaming MPOA / ARA design, usage and tests).
 - Refusal-rate scoring is not part of the streaming path (it needs generation); evaluate the exported GGUF in
-  llama.cpp. KL-based scoring (one forward pass per trial) and the ARA modifier are the next steps.
+  llama.cpp. KL-based scoring (one forward pass per trial) and the ARA modifier are implemented.

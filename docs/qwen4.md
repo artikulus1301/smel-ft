@@ -1,0 +1,66 @@
+# Qwen4-Exp support (`qwen4`)
+
+How the Qwen4 branch (`qwen4` git branch) maps `Qwen/Qwen4-35B-A3B` onto the layer-major, 8 GB pipeline, and how it
+is tested. For the fine-tuning stages see the main README; for the streaming decensoring see
+[decensor.md](decensor.md).
+
+## What Qwen4 adds over Qwen3.5/3.6
+
+Qwen4-Exp keeps the Qwen3.5 MoE skeleton (Gated DeltaNet + fused routed experts + shared expert) and changes the
+residual stream and attention:
+
+| feature | transformers | in the pipeline |
+|---|---|---|
+| **Hyper-connections** | `hc_count` parallel residual streams, flattened into the last dim: hidden state width `hc_count * hidden`; `GatedResidual` mixes the streams into a width-`hidden` input and injects a sublayer output into every stream | residual width = `Dims.residual_width`; `gated_residual` re-implements `Qwen4ExpTextGatedResidual`; `bottom`/`probe` repeat the embedding `hc_count` times |
+| **Qwen Sparse Attention** | `Qwen4ExpTextQSAIndexer` selects ≤ `indexer_budget` tokens per query | for `max_len ≤ indexer_budget` (2048) the indexer selects all visible tokens, so `qwen_sparse_attention` uses a plain causal attention fast path; longer inputs raise `NotImplementedError` |
+| **Per-Layer Embedding (PLE / n-gram)** | hashed bigram/trigram embedding added on `ple_layer_ids` (layer 2); conv + gating | `_ngram_embedding`, `_ple_short_conv`, `_ple_packed` (context/conv reset at packed-sequence boundaries); `ctx.ids` carries the raw token ids |
+| **Head** | no final norm; `hyper_connection_mixer` collapses the streams, then `lm_head` | `Dims.final_norm() is None`, `Dims.final_mixer()`; `LayerMajorRunner._head` uses the mixer for `qwen4` |
+| **Gated DeltaNet** | `output_gate_type="sigmoid"` | `gated_rmsnorm(..., act=d.output_gate_type)` |
+
+`mlp.experts.*` and `mlp.shared_expert.*` keep the Qwen3.5 names, so the fused-expert MoE path, packing and merge are
+shared with `qwen3_5_moe`.
+
+## Code map
+
+| file | qwen4 changes |
+|---|---|
+| `smel/model_io.py` | `Dims._qwen4` (`full_attention → qwen_sparse_attention`, `hc_*`, `indexer_*`, `ple_*`, `eos_token_id`), `Dims.residual_width`, `Checkpoint.final_norm/final_mixer`, `SHARED_MLP["qwen4"]` |
+| `smel/layer_runner.py` | `rmsnorm_grouped`, `gated_residual`, PLE helpers, `layer_forward_qwen4`, qwen4 dispatch, head-mixer in `LayerMajorRunner._head`, optional `cap` for module I/O |
+| `smel/bottom.py` | embedding repeated over `hc_count`, `residual_width` buffers, token ids in the seq context |
+| `smel/moe.py` | `shared_mlp`/`moe_forward` accept `cap` (module I/O capture for decensoring) |
+| `smel/tiny.py` | `tiny_qwen4_config` / `build_tiny_qwen4`; `save_tiny_checkpoint` keeps integer buffers exact |
+| `scripts/pack.py`, `train.py`, `eval.py` | build/consume the qwen4 head (mixer vs final norm) |
+| `scripts/make_tiny_e2e.py` | `--arch qwen4` |
+| `configs/qwen4.yaml` | the profile for `Qwen/Qwen4-35B-A3B` |
+
+## Config notes
+
+- `data.max_len` must stay `≤ indexer_budget` (2048) to use the causal fast path.
+- `model.expert_group` dequantizes experts in small groups (256 experts, top-8).
+- Everything else (probe, select, cache, pack, train, merge, export) is unchanged; `model_dir` points at the bf16
+  safetensors.
+
+## Tests (`tests/test_qwen4.py`, `tests/test_qwen4_extra.py`)
+
+Exactness against `transformers` on a tiny random model of the same class (fp32 unless noted):
+
+- **Forward** `layer_forward_qwen4` vs `Qwen4ExpForCausalLM`: max rel error ~1e-6 for 17/40/64 tokens; sequence
+  packing == separate runs.
+- **PLE** forward vs HF: ~5e-7; PLE packing == separate.
+- **GatedResidual** vs `Qwen4ExpTextGatedResidual`: mixed input and injection weights match.
+- **Grouped RMSNorm** vs a hand-computed reference.
+- **QSA guard**: sequences longer than `indexer_budget` raise `NotImplementedError`.
+- **Capture (`cap`)**: `o_proj`/`out_proj` and shared `down_proj` outputs equal `input @ Wᵀ`; `moe_forward` output is
+  unchanged by capture.
+- **Checkpoint/Dims**: `full_attention → qwen_sparse_attention`, `residual_width`, `final_norm is None`,
+  `final_mixer` keys, integer PLE buffers keep `int64`, shard count.
+- **Streamed bottom == in-memory layer loop** (bf16); **LoRA gradients == autograd** (loss identical, grad rel 1.6e-5).
+- **Full tiny e2e** (`scripts/make_tiny_e2e.py --arch qwen4` + every stage): probe → select → cache → pack → train →
+  eval → merge.
+
+## Known limits
+
+- The QSA indexer selection for sequences longer than `indexer_budget` is not implemented (the fast path covers the
+  2048-token training window).
+- The full PLE n-gram table (~tens of GB) is read per layer like other weights; it is not specially cached.
+- PLE-aware GGUF export of a decensored model is part of the export phase, not the layer support.
