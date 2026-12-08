@@ -218,14 +218,13 @@ def _q4_mbs(model, seqs):
     return hs, ctxs, tg
 
 
-def test_lora_grads_match_autograd():
-    model = build_tiny_qwen4(seed=0, dtype=torch.float32, ple=True)
+def _lora_grads_check(model, lens):
     d = dims(model)
     L = 2
     block = list(range(L, d.n_layers))
     g = torch.Generator().manual_seed(5)
     seqs = []
-    for n in (23, 31):
+    for n in lens:
         ids = torch.randint(0, 512, (n,), generator=g).to(DEV)
         tgt = torch.full((n,), -100, dtype=torch.long, device=DEV)
         tgt[n // 3:n - 1] = ids[n // 3 + 1:n]
@@ -268,4 +267,14 @@ def test_lora_grads_match_autograd():
                 for n, p in lora.named_parameters())
     print(f"worst LoRA grad rel err {worst:.2e}")
     assert worst < 1e-3
+
+
+def test_lora_grads_match_autograd():
+    _lora_grads_check(build_tiny_qwen4(seed=0, dtype=torch.float32, ple=True), (23, 31))
+
+
+def test_lora_grads_match_autograd_qsa():
+    # lengths > indexer_budget (8) so the real QSA indexer runs inside the trained block
+    _lora_grads_check(build_tiny_qwen4(seed=0, dtype=torch.float32, ple=True, indexer_budget=8,
+                                       indexer_compress_ratio=2), (12, 13))
 

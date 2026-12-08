@@ -30,7 +30,8 @@ compress_ratio`), keeps those tokens plus the `< compress_ratio` tail, and runs 
 only for longer sequences (the training window stays ≤ 2048).
 
 The per-query block selection is a Python loop (O(seq² / compress_ratio)); it only runs for long inputs. A chunked
-gather+SDPA / FlexAttention variant, and the LoRA-gradient / bitwise-repeat-backward tests, are follow-ups.
+gather+SDPA / FlexAttention variant and a bitwise-repeat-backward determinism test are follow-ups; LoRA gradients
+through the QSA path are tested against autograd.
 
 ## Code map
 
@@ -100,8 +101,8 @@ Exactness against `transformers` on a tiny random model of the same class (fp32 
 
 - The QSA indexer is implemented (block selection matches `transformers`), but the per-query selection is a Python
   loop used only for sequences longer than `indexer_budget`; training keeps `max_len ≤ 2048` on the causal fast path.
-  A chunked gather+SDPA / FlexAttention variant, deterministic-backward LoRA-gradient tests and one real-layer check
-  are the remaining step-2 items.
+  A chunked gather+SDPA / FlexAttention variant, a bitwise-repeat-backward determinism test and one real-layer check
+  are the remaining step-2 items (LoRA gradients through QSA are tested).
 - PLE-aware GGUF export of a decensored model is part of the export phase, not the layer support.
 - PLE key/value precompute (step 1) is implemented and tested (`smel/ple_kv.py`); the cross-stage wiring — eval and
   the decensor trials loading the saved store so they reuse key/value across passes — is still to be done.
