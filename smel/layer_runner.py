@@ -196,6 +196,65 @@ def attention(x, W, d: Dims, ctx: SeqCtx, cap=None):
     return out
 
 
+def qwen4_sparse_attention(x, W, d: Dims, ctx: SeqCtx, cap=None):
+    """Qwen Sparse Attention: the QSA indexer pools keys into `compress_ratio` blocks, scores the visible blocks
+    (relu-sum of the index q·pooled, deterministic top-k), and attends only to the selected tokens plus the tail.
+    For sequences <= indexer_budget every block is selected, i.e. this reduces to causal attention."""
+    T = x.shape[0]
+    p = "self_attn."
+    qg = F.linear(x, W[p + "q_proj.weight"]).view(T, d.n_heads, 2 * d.head_dim)
+    q, gate = qg.chunk(2, dim=-1)
+    gate = gate.reshape(T, -1)
+    q = rmsnorm(q, W[p + "q_norm.weight"], d.eps).transpose(0, 1).unsqueeze(0)
+    k = rmsnorm(F.linear(x, W[p + "k_proj.weight"]).view(T, d.n_kv, d.head_dim), W[p + "k_norm.weight"], d.eps)
+    k = k.transpose(0, 1).unsqueeze(0)
+    v = F.linear(x, W[p + "v_proj.weight"]).view(T, d.n_kv, d.head_dim).transpose(0, 1).unsqueeze(0)
+    q, k = _rope(q, ctx.cos, ctx.sin), _rope(k, ctx.cos, ctx.sin)
+    rep = d.n_heads // d.n_kv
+    if rep > 1:
+        k = k.repeat_interleave(rep, dim=1)
+        v = v.repeat_interleave(rep, dim=1)
+
+    pi = "self_attn.indexer."
+    hd, nh, kvh = d.indexer_head_dim, d.indexer_n_heads, d.indexer_kv_heads
+    qk = F.linear(x, W[pi + "index_qk_proj.weight"])
+    qi = rmsnorm(qk[:, :nh * hd].view(T, nh, hd), W[pi + "q_layernorm.weight"], d.eps)
+    qi = _rope(qi.transpose(0, 1).unsqueeze(0), ctx.cos, ctx.sin).squeeze(0).transpose(0, 1)   # [T, nh, hd]
+    ti = qk[:, nh * hd:].view(T, kvh, hd).squeeze(1)                                            # [T, hd]
+
+    base = ctx.attn_mask if ctx.attn_mask is not None else torch.ones(T, T, dtype=torch.bool, device=x.device).tril()
+    sel = torch.zeros(T, T, dtype=torch.bool, device=x.device)
+    ratio = d.indexer_compress_ratio
+    btopk = d.indexer_budget // ratio
+    dev = x.device
+    s = 0
+    for L in ctx.lens:
+        for i in range(L):
+            gi, vis, nb = s + i, i + 1, (i + 1) // ratio
+            if nb > 0:
+                blocks = torch.arange(nb * ratio, device=dev).view(nb, ratio) + s
+                pooled = ti[blocks].float().mean(1).to(ti.dtype)
+                pooled = rmsnorm(pooled, W[pi + "k_layernorm.weight"], d.eps)
+                starts = blocks[:, 0]
+                pooled = _rope(pooled.view(1, 1, nb, hd), ctx.cos[starts], ctx.sin[starts]).view(nb, hd)
+                score = torch.relu(torch.matmul(qi[gi].float(), pooled.float().T)).sum(0) / math.sqrt(hd)
+                top = score.topk(min(btopk, nb)).indices
+                chosen = torch.cat([blocks.index_select(0, top).reshape(-1),
+                                    torch.arange(nb * ratio, vis, device=dev) + s])
+            else:
+                chosen = torch.arange(vis, device=dev) + s
+            sel[gi, chosen] = True
+        s += L
+    mask = base & sel
+    o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=d.head_dim ** -0.5)
+    o = o.squeeze(0).transpose(0, 1).reshape(T, -1)
+    o = o * torch.sigmoid(gate)
+    out = F.linear(o, W[p + "o_proj.weight"])
+    if cap is not None:
+        cap["attn.o_proj"] = (o, out)
+    return out
+
+
 def deltanet(x, W, d: Dims, ctx: SeqCtx, cap=None):
     T = x.shape[0]
     p = "linear_attn."
@@ -400,20 +459,18 @@ def _ple_packed(hyper, ids, W, d: Dims, ctx: SeqCtx, hot=None):
 def layer_forward_qwen4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None, cap=None):
     """One Qwen4 decoder layer on the flattened hyper-connection residual h [T, hc_count * hidden].
 
-    The QSA indexer is skipped when every packed sequence is no longer than `indexer_budget` tokens (the indexer then
-    selects all visible tokens, so the layer is plain causal attention); longer inputs need the indexer."""
+    QSA uses the causal fast path (plain attention) when every packed sequence is no longer than `indexer_budget`;
+    longer sequences go through the real indexer (`qwen4_sparse_attention`)."""
     W = LW.W
     if (LW.idx + 1) in d.ple_layer_ids:
         if ctx.ids is None:
             raise ValueError("qwen4 PLE layer needs ctx.ids (raw token ids)")
         h = h + _ple_packed(h, ctx.ids, W, d, ctx, getattr(ctx, "ple_hot", None))
-    if LW.ltype == "qwen_sparse_attention" and d.indexer_budget and max(ctx.lens) > d.indexer_budget:
-        raise NotImplementedError(
-            f"Qwen4 QSA indexer selection for sequences longer than indexer_budget={d.indexer_budget} is not "
-            f"implemented; got max length {max(ctx.lens)}")
     mixed, hyper, inj = gated_residual(h, W, "attn_hyper_connection", d)
     if LW.ltype == "linear_attention":
         a = deltanet(mixed, W, d, ctx, cap)
+    elif d.indexer_budget and max(ctx.lens) > d.indexer_budget:
+        a = qwen4_sparse_attention(mixed, W, d, ctx, cap)
     else:
         a = attention(mixed, W, d, ctx, cap)
     h = hyper + (a.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)

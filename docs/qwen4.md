@@ -12,13 +12,25 @@ residual stream and attention:
 | feature | transformers | in the pipeline |
 |---|---|---|
 | **Hyper-connections** | `hc_count` parallel residual streams, flattened into the last dim: hidden state width `hc_count * hidden`; `GatedResidual` mixes the streams into a width-`hidden` input and injects a sublayer output into every stream | residual width = `Dims.residual_width`; `gated_residual` re-implements `Qwen4ExpTextGatedResidual`; `bottom`/`probe` repeat the embedding `hc_count` times |
-| **Qwen Sparse Attention** | `Qwen4ExpTextQSAIndexer` selects ≤ `indexer_budget` tokens per query | for `max_len ≤ indexer_budget` (2048) the indexer selects all visible tokens, so `qwen_sparse_attention` uses a plain causal attention fast path; longer inputs raise `NotImplementedError` |
+| **Qwen Sparse Attention** | `Qwen4ExpTextQSAIndexer` selects ≤ `indexer_budget` tokens per query | `qwen_sparse_attention`: for `max_len ≤ indexer_budget` (2048) the indexer selects all visible tokens, so a plain causal attention fast path is used; longer sequences run the real indexer (`qwen4_sparse_attention`: `compress_ratio`-pooled blocks, relu top-k, tail tokens) |
 | **Per-Layer Embedding (PLE / n-gram)** | hashed bigram/trigram embedding added on `ple_layer_ids` (layer 2); conv + gating | `_ngram_embedding`, `_ple_short_conv`, `_ple_packed` (context/conv reset at packed-sequence boundaries); `ctx.ids` carries the raw token ids |
 | **Head** | no final norm; `hyper_connection_mixer` collapses the streams, then `lm_head` | `Dims.final_norm() is None`, `Dims.final_mixer()`; `LayerMajorRunner._head` uses the mixer for `qwen4` |
 | **Gated DeltaNet** | `output_gate_type="sigmoid"` | `gated_rmsnorm(..., act=d.output_gate_type)` |
 
 `mlp.experts.*` and `mlp.shared_expert.*` keep the Qwen3.5 names, so the fused-expert MoE path, packing and merge are
 shared with `qwen3_5_moe`.
+
+## Qwen Sparse Attention (indexer)
+
+`qwen4_sparse_attention` (in `smel/layer_runner.py`) ports `Qwen4ExpTextQSAIndexer`: it projects an index q / raw
+keys, pools the visible keys into `compress_ratio`-sized blocks (rotated at the block start), scores blocks with
+`relu(q·pooled)` summed over heads, takes a deterministic top-`block_topk` (`block_topk = indexer_budget /
+compress_ratio`), keeps those tokens plus the `< compress_ratio` tail, and runs SDPA over the resulting mask. For
+`max_len ≤ indexer_budget` the mask is exactly causal, so the fast path (tested earlier) is used; the indexer runs
+only for longer sequences (the training window stays ≤ 2048).
+
+The per-query block selection is a Python loop (O(seq² / compress_ratio)); it only runs for long inputs. A chunked
+gather+SDPA / FlexAttention variant, and the LoRA-gradient / bitwise-repeat-backward tests, are follow-ups.
 
 ## Code map
 
@@ -74,7 +86,8 @@ Exactness against `transformers` on a tiny random model of the same class (fp32 
 - **PLE** forward vs HF: ~5e-7; PLE packing == separate.
 - **GatedResidual** vs `Qwen4ExpTextGatedResidual`: mixed input and injection weights match.
 - **Grouped RMSNorm** vs a hand-computed reference.
-- **QSA guard**: sequences longer than `indexer_budget` raise `NotImplementedError`.
+- **QSA guard / indexer**: sequences longer than `indexer_budget` run the real indexer and match `transformers`
+  (lengths 12/17/40, fp32, max rel ~1e-6); packed sequences match separate runs.
 - **Capture (`cap`)**: `o_proj`/`out_proj` and shared `down_proj` outputs equal `input @ Wᵀ`; `moe_forward` output is
   unchanged by capture.
 - **Checkpoint/Dims**: `full_attention → qwen_sparse_attention`, `residual_width`, `final_norm is None`,
@@ -85,8 +98,10 @@ Exactness against `transformers` on a tiny random model of the same class (fp32 
 
 ## Known limits
 
-- The QSA indexer selection for sequences longer than `indexer_budget` is not implemented (the fast path covers the
-  2048-token training window). Step 2 ports the real indexer.
+- The QSA indexer is implemented (block selection matches `transformers`), but the per-query selection is a Python
+  loop used only for sequences longer than `indexer_budget`; training keeps `max_len ≤ 2048` on the causal fast path.
+  A chunked gather+SDPA / FlexAttention variant, deterministic-backward LoRA-gradient tests and one real-layer check
+  are the remaining step-2 items.
 - PLE-aware GGUF export of a decensored model is part of the export phase, not the layer support.
 - PLE key/value precompute (step 1) is implemented and tested (`smel/ple_kv.py`); the cross-stage wiring — eval and
   the decensor trials loading the saved store so they reuse key/value across passes — is still to be done.

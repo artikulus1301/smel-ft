@@ -78,14 +78,14 @@ def _layer_weights(model, l):
     return d, LayerWeights(l, d.layer_types[l], t, LayerExperts(BF16Experts(gu, dn), group=4, act=d.act))
 
 
-def test_qsa_raises_over_budget():
+def test_qsa_over_budget_runs():
     model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=False, indexer_budget=8, indexer_compress_ratio=2)
     d, LW = _layer_weights(model, 3)                   # layer 3 is qwen_sparse_attention
     ids = torch.randint(0, 512, (12,), generator=torch.Generator().manual_seed(0)).to(DEV)  # 12 > budget 8
-    h = torch.zeros(12, d.residual_width, device=DEV, dtype=torch.bfloat16)
+    h = torch.randn(12, d.residual_width, device=DEV, dtype=torch.bfloat16)
     ctx = make_ctx([12], d, DEV, torch.bfloat16, ids=ids)
-    with pytest.raises(NotImplementedError):
-        layer_forward(h, LW, d, ctx)
+    out = layer_forward(h, LW, d, ctx)                 # real indexer selects blocks; no longer not-implemented
+    assert out.shape == h.shape and torch.isfinite(out).all()
 
 
 # ----------------------------------------------------------------------------------------------- capture (cap)

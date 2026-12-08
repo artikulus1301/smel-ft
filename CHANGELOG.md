@@ -43,6 +43,10 @@ All notable changes to this project are documented here. The format is based on
 - **Qwen4 PLE key/value precompute.** `smel/ple_kv.py` computes the ids-only `key`/`value` per dialog/layer once
   (`PleKV`, safetensors) and reuses them through `ctx.ple_kv`, skipping the re-hash and the key/value projections.
   Tests: `tests/test_ple_kv.py` (exact parity on-the-fly vs precomputed, with/without hot rows, save/load).
+- **Qwen4 Qwen Sparse Attention (QSA) indexer (step 2).** `qwen4_sparse_attention` ports the indexer: `compress_ratio`
+  block pooling (rotated at block starts), `relu(q·pooled)` scoring, deterministic top-`block_topk`, tail tokens, and
+  SDPA over the selected mask. Used for sequences longer than `indexer_budget`; `≤ 2048` keeps the causal fast path.
+  Tests: `tests/test_qsa.py` (fp32 vs transformers for lengths 12/17/40, packing); the guard test now checks it runs.
 
 ### Fixed
 
