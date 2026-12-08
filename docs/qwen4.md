@@ -69,6 +69,11 @@ The n-gram embedding table is enormous, so it is never read whole. `smel/ple_hot
 On a tiny corpus this reads ~8% of the table; the tests check exact parity with the full path (hits and misses),
 layer forward + packing, and save/load.
 
+The **real** checkpoint stores the table sharded as `ngram_embedding.shard_{i}.weight` (the 5.26 layout; 128 parts,
+160M rows in Qwen4-35B-A3B). `ple_table_parts` / `read_rows` map every global id to the part that owns it and read
+only those rows: a 3-sequence corpus reads ~0.0005% of the table. `scripts/check_qwen4_real.py` validates this on the
+real weights (hot rows equal the full-row reads) and runs one real QSA layer.
+
 ## PLE key/value precompute
 
 PLE's `key` and `value` depend only on the token ids (through the n-gram embedding); `query`, the gate and the conv
@@ -99,10 +104,10 @@ Exactness against `transformers` on a tiny random model of the same class (fp32 
 
 ## Known limits
 
-- The QSA indexer is implemented (block selection matches `transformers`), but the per-query selection is a Python
-  loop used only for sequences longer than `indexer_budget`; training keeps `max_len ≤ 2048` on the causal fast path.
-  A chunked gather+SDPA / FlexAttention variant, a bitwise-repeat-backward determinism test and one real-layer check
-  are the remaining step-2 items (LoRA gradients through QSA are tested).
+- The QSA indexer is implemented (block selection matches `transformers`) and a real QSA layer runs on the real weights
+  (`scripts/check_qwen4_real.py`). The per-query selection is a Python loop used only for sequences longer than
+  `indexer_budget`; training keeps `max_len ≤ 2048` on the causal fast path. A chunked gather+SDPA / FlexAttention
+  variant and a bitwise-repeat-backward determinism test remain.
 - PLE-aware GGUF export of a decensored model is part of the export phase, not the layer support.
 - PLE key/value precompute (step 1) is implemented and tested (`smel/ple_kv.py`); the cross-stage wiring — eval and
   the decensor trials loading the saved store so they reuse key/value across passes — is still to be done.

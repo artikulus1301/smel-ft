@@ -48,6 +48,10 @@ All notable changes to this project are documented here. The format is based on
   SDPA over the selected mask. Used for sequences longer than `indexer_budget`; `≤ 2048` keeps the causal fast path.
   Tests: `tests/test_qsa.py` (fp32 vs transformers for lengths 12/17/40, packing); LoRA gradients through the QSA
   path vs autograd (`tests/test_qwen4.py`); the guard test now checks it runs.
+- **Qwen4 real checkpoint layout.** The PLE n-gram table is stored **sharded** (`ngram_embedding.shard_{i}.weight`,
+  128 parts / 160M rows in Qwen4-35B-A3B); `ple_table_parts` / `read_rows` map ids to parts so the hot-rows path reads
+  only the corpus rows (~0.0005% for a short corpus). `scripts/check_qwen4_real.py` validates it and a real QSA layer
+  on the real weights.
 
 ### Fixed
 
