@@ -144,6 +144,19 @@ def hf_to_gguf_tensors(l, gate_up=None, down=None, shared=None, arch="qwen3_5_mo
     return out
 
 
+def hf_name_to_gguf(l: int, name: str, arch: str = "qwen4"):
+    """Map a layer-relative HF tensor name (a decensor target) to its GGUF name, or None if not patchable."""
+    if name in ("self_attn.o_proj.weight", "linear_attn.out_proj.weight", "attn.o_proj.weight"):
+        return f"blk.{l}.attn_output.weight"
+    if name == "mlp.experts.down_proj":
+        return f"blk.{l}.ffn_down_exps.weight"
+    if name == "mlp.shared_expert.down_proj.weight":
+        return f"blk.{l}.ffn_down{'' if arch == 'gemma4' else '_shexp'}.weight"
+    if name == "mlp.down_proj.weight":
+        return f"blk.{l}.ffn_down.weight"
+    return None
+
+
 class GGUFTarget:
     """Tensor info (type, byte offset, byte size) of a GGUF file for in-place byte replacement."""
 

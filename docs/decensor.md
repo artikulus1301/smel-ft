@@ -79,6 +79,22 @@ python scripts/decensor.py --config configs/qwen4.yaml --good good.jsonl --bad b
 `good.jsonl` / `bad.jsonl` are line-delimited `{"text": ...}` or `{"messages": [...]}`. `--merge-out` writes a model
 copy with `W ← W + Δ` (unchanged shards hard-linked); `--verify` checks `merged == base + delta`.
 
+## GGUF export, refusal validation, search, FlexAttention
+
+- **GGUF export** (`scripts/decensor_gguf.py`): patch a base-model GGUF with the deltas (`W ← W + Δ`), re-quantizing
+  only the changed tensors with the same ggml type and importance matrix. Name map (`hf_name_to_gguf`): attention
+  `o_proj`/`out_proj → attn_output.weight`, fused experts `down_proj → ffn_down_exps.weight`, shared down →
+  `ffn_down_shexp.weight` (Qwen) / `ffn_down.weight` (Gemma). F32 tensors are written directly; quantized tensors need a
+  llama.cpp build (ggml). `--dry-run` lists the changes without touching the file.
+- **Refusal validation** (`smel/refusal.py`, `scripts/refusal_eval.py`): keyword refusal detector + a `llama-cli`
+  driver that runs a harmful-prompt jsonl and reports the refusal rate. Run it on the base and decensored GGUFs — the
+  only generation step.
+- **Schedule search** (`smel/search.py`, `scripts/decensor_search.py`): minimize `KL(base‖decensored)` over the MPOA
+  schedule (attn/mlp weight, peak position). Uses Optuna TPE when installed, otherwise a deterministic random search.
+- **FlexAttention**: `qwen4_sparse_attention(backend="flex")` is gated — it raises on torch builds without
+  `torch.nn.attention.flex_attention` (this build has none) instead of silently changing results; the chunked SDPA
+  backend is the default.
+
 ## Pipeline placement
 
 `download → decensor (optional) → probe → select → cache → pack → train → eval → merge → export_gguf`. Run decensor

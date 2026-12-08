@@ -58,6 +58,15 @@ All notable changes to this project are documented here. The format is based on
 - **Step 2 — QSA chunked SDPA and determinism.** Chunked query SDPA (bitwise-identical to the full computation) is used
   from the dispatcher (chunk 256); forward/backward determinism (`tests/test_qsa.py`) and LoRA gradients through the
   QSA path vs autograd are tested.
+- **Decensor GGUF export, refusal validation, schedule search, FlexAttention flag.**
+  - `scripts/decensor_gguf.py` + `hf_name_to_gguf`: patch a base GGUF with decensor deltas (same ggml type + imatrix;
+    `o_proj → attn_output.weight`, experts `down → ffn_down_exps.weight`, shared → `ffn_down_shexp.weight`); F32 direct,
+    quantized needs llama.cpp; `--dry-run`.
+  - `smel/refusal.py` + `scripts/refusal_eval.py`: keyword refusal rate driven by `llama-cli`.
+  - `smel/search.py` + `scripts/decensor_search.py`: TPE (Optuna when present) / deterministic random search over the
+    MPOA schedule by KL.
+  - `qwen4_sparse_attention(backend="flex")` gated (raises when `flex_attention` is absent); chunked SDPA stays default.
+  - Tests: `tests/test_refusal_search_gguf.py` (refusal detector, search minimum, GGUF name map); QSA flex gating.
 
 ### Fixed
 

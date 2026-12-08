@@ -196,10 +196,20 @@ def attention(x, W, d: Dims, ctx: SeqCtx, cap=None):
     return out
 
 
-def qwen4_sparse_attention(x, W, d: Dims, ctx: SeqCtx, cap=None, chunk=None):
+def qwen4_sparse_attention(x, W, d: Dims, ctx: SeqCtx, cap=None, chunk=None, backend="sdpa"):
     """Qwen Sparse Attention: the QSA indexer pools keys into `compress_ratio` blocks, scores the visible blocks
     (relu-sum of the index q·pooled, deterministic top-k), and attends only to the selected tokens plus the tail.
-    For sequences <= indexer_budget every block is selected, i.e. this reduces to causal attention."""
+    For sequences <= indexer_budget every block is selected, i.e. this reduces to causal attention.
+
+    `backend="sdpa"` uses the (optionally chunked) SDPA over the selected mask. `backend="flex"` is gated: it needs
+    `torch.nn.attention.flex_attention`, which this torch build does not provide, so it raises instead of silently
+    falling back (use the chunked SDPA path)."""
+    if backend == "flex":
+        try:
+            from torch.nn.attention.flex_attention import flex_attention  # noqa: F401
+        except Exception as e:  # pragma: no cover - depends on the torch build
+            raise RuntimeError(f"FlexAttention is unavailable in this torch build: {e}") from e
+        raise NotImplementedError("FlexAttention QSA backend is not implemented; use backend='sdpa' (chunked)")
     T = x.shape[0]
     p = "self_attn."
     qg = F.linear(x, W[p + "q_proj.weight"]).view(T, d.n_heads, 2 * d.head_dim)

@@ -103,3 +103,13 @@ def test_qsa_backward_bitwise_repeat(qsa):
     g1, g2 = grad(), grad()
     print("QSA backward repeat bitwise equal:", bool(torch.equal(g1, g2)))
     assert torch.equal(g1, g2)
+
+
+def test_qsa_flex_backend_gated(qsa):
+    import importlib.util
+    d, LW, x, ctx = _qsa_layer_inputs(qsa, 20)
+    have_flex = importlib.util.find_spec("torch.nn.attention.flex_attention") is not None
+    if have_flex:
+        pytest.skip("flex_attention present; gating test only covers its absence")
+    with pytest.raises(RuntimeError):
+        qwen4_sparse_attention(x, LW.W, d, ctx, backend="flex")
