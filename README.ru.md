@@ -29,6 +29,8 @@
 ## Как это работает
 
 ```
+decensor опционально: training-free MPOA-абляция, слой за слоем (без генерации): residual по good/bad промптам ->
+         направление на слой -> low-rank дельта для o_proj / down_proj (вкл. экспертов); пишет файл дельт
 probe    один проход всех слоёв, слой за слоем, по доменному и общему тексту; статистика роутера
 select   D_l = KL(p_domain || p_general) по слоям -> точка разреза L; в каждом слое минимальный набор экспертов,
          покрывающий p = 50% доменной gate-массы (не больше k_max = 12); оценка VRAM / RAM / времени
@@ -75,6 +77,7 @@ export   GGUF: копия существующего кванта базовой
 | архитектура | проверенная модель | что обучается рядом с выбранными экспертами | конфиг |
 |---|---|---|---|
 | `qwen3_5_moe` (Qwen3.5/3.6 MoE) | `Qwen/Qwen3.6-35B-A3B` | shared-эксперт | [configs/default.yaml](configs/default.yaml) |
+| `qwen4` (Qwen4-Exp MoE) | `Qwen/Qwen4-35B-A3B` | routed + shared-эксперт | [configs/qwen4.yaml](configs/qwen4.yaml) |
 | `gemma4` с MoE-блоком | `google/gemma-4-26B-A4B-it` | плотный MLP | [configs/gemma4.yaml](configs/gemma4.yaml) |
 
 Оба пути сверяются с transformers на маленьких случайных моделях того же класса (`tests/`), слои Gemma 4 — ещё и на
@@ -105,6 +108,10 @@ python scripts/download.py                    # Qwen; для Gemma 4: --repo goo
 python scripts/make_general.py                # общий текст -> data/general.jsonl (русская Википедия + чаты);
                                               # или положите туда свой обычный текст
 # для Gemma 4 добавьте --config configs/gemma4.yaml ко всем командам ниже
+
+# по желанию, потоково и без обучения: decensor (Heretic MPOA) до профилирования; пишет float32-файл дельт:
+python scripts/decensor.py --good good.jsonl --bad bad.jsonl --out work/decensor.safetensors
+#   good/bad — jsonl из {"text": ...} или {"messages": [...]}; генерация не используется, refusal-rate проверяйте на GGUF
 
 # по желанию: прогон всего конвейера на маленькой случайной модели того же класса (минуты):
 python scripts/make_tiny_e2e.py --general data/general.jsonl          # --arch gemma4 для Gemma
@@ -212,7 +219,7 @@ smel/       библиотека: model_io (доступ к чекпойнту, 
             слоёв), pack (упаковка + точное слияние), gguf_patch, pipeline (конфиг, хранилища), tiny (тестовые модели),
             mixed_experts (GGUF с горячими и холодными экспертами)
 scripts/    этапы конвейера, expert_usage + mixed_experts_gguf (инференс), scripts/bench/ — бенчмарки
-configs/    default.yaml (Qwen), gemma4.yaml
+configs/    default.yaml (Qwen), qwen4.yaml (Qwen4), gemma4.yaml
 ui/         веб-интерфейс: server.py (стандартная библиотека), index.html (конвейер), chat.html + chat_backend.py (окно чата)
 tests/      тесты эквивалентности с transformers на маленьких случайных моделях обоих классов, устройство смешанного GGUF
 examples/   persona_eval: генерация, автометрики, слепые попарные судьи (по эталонным ответам; на одинаковых контекстах)

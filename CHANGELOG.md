@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to this project are documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- **Qwen4-Exp (`qwen4`) support.** Qwen4-35B-A3B is now a first-class architecture: hyper-connections
+  (`hc_count` residual streams, residual width `hc_count * hidden`), Qwen Sparse Attention (QSA; the indexer is a
+  no-op for sequences `<= indexer_budget = 2048`, so a causal fast path is used and asserted), the Per-Layer Embedding
+  (PLE n-gram) table on layer 2, and the head collapse via `hyper_connection_mixer` instead of a final norm.
+  - `smel/model_io.py`: `Dims._qwen4`, `residual_width`, `final_norm()` / `final_mixer()`.
+  - `smel/layer_runner.py`: `rmsnorm_grouped`, `gated_residual`, PLE, `layer_forward_qwen4`, qwen4 head in the runner.
+  - `smel/bottom.py`: embedding repeated over `hc_count`, residual width, token ids passed for PLE.
+  - `scripts/pack.py`, `scripts/train.py`, `scripts/eval.py`: qwen4 head (mixer) wiring.
+  - `configs/qwen4.yaml`; `scripts/make_tiny_e2e.py --arch qwen4`.
+  - `tests/test_qwen4.py`: forward/PLE/packing vs transformers (fp32), checkpoint layout, streamed bottom vs in-memory
+    bf16, and LoRA gradients vs autograd.
+- **Streaming, training-free decensoring (Heretic MPOA).** `smel/decensor.py` + `scripts/decensor.py` compute the
+  per-layer refusal directions and the magnitude-preserving orthogonal ablation deltas layer by layer, with the same
+  streamed weights as probe/train and **without autoregressive generation**:
+  - `collect_residual_means` (Heretic-faithful: hyper-connection streams are averaged; the last residual is the
+    post-mixer output for qwen4 and the post-final-norm output otherwise), `compute_directions`,
+    `mpoa_delta_2d` / `mpoa_delta_experts` (`none` / `pre` / `full` with low-rank SVD), `layer_deltas` and the
+    `WeightDistribution` schedule.
+  - `tests/test_decensor.py`: direction-zeroing, residual means vs transformers, target mapping, delta application.
+- `data`: tool schemas (`tools`) are passed through the chat template in `encode_chat`.
+
+### Fixed
+
+- `save_tiny_checkpoint` now keeps integer/bool buffers exact; casting Qwen4's int64 PLE n-gram id buffers to bf16
+  corrupted them.
+
+## Notes
+
+- Refusal-rate scoring is not part of the streaming path (it needs generation); evaluate the exported GGUF in
+  llama.cpp. KL-based scoring (one forward pass per trial) and the ARA modifier are the next steps.

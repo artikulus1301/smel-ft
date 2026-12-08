@@ -27,6 +27,8 @@ general text. The task in both was a persona fine-tune on 1000 Russian chat dial
 ## How it works
 
 ```
+decensor optional: training-free MPOA abliteration, layer by layer (no generation): good/bad prompt residuals ->
+         per-layer direction -> low-rank delta on o_proj / down_proj (incl. experts); writes a delta file
 probe    run all layers once, layer by layer, over domain and general text; record the router distribution
 select   D_l = KL(p_domain || p_general) per layer -> cut layer L; per layer the smallest expert set that covers
          p = 50% of the domain gate mass (<= k_max = 12); budget estimate for VRAM / RAM / time
@@ -71,6 +73,7 @@ Architectures of transformers; sizes are read from `config.json`.
 | architecture | tested model | trained next to the selected experts | config |
 |---|---|---|---|
 | `qwen3_5_moe` (Qwen3.5/3.6 MoE) | `Qwen/Qwen3.6-35B-A3B` | shared expert | [configs/default.yaml](configs/default.yaml) |
+| `qwen4` (Qwen4-Exp MoE) | `Qwen/Qwen4-35B-A3B` | routed experts + shared expert | [configs/qwen4.yaml](configs/qwen4.yaml) |
 | `gemma4` with a MoE block | `google/gemma-4-26B-A4B-it` | dense MLP | [configs/gemma4.yaml](configs/gemma4.yaml) |
 
 Both paths are checked against transformers on tiny random models of the same class (`tests/`), and the Gemma 4
@@ -100,6 +103,10 @@ python scripts/download.py                    # Qwen; for Gemma 4: --repo google
 python scripts/make_general.py                # reference text -> data/general.jsonl (Russian wiki + chats);
                                               # or put your own general text there
 # for Gemma 4 add --config configs/gemma4.yaml to every command below
+
+# optional, streaming and training-free: decensor (Heretic MPOA) before profiling; writes a float32 delta file:
+python scripts/decensor.py --good good.jsonl --bad bad.jsonl --out work/decensor.safetensors
+#   good/bad are jsonl of {"text": ...} or {"messages": [...]}; no generation is used, refusal rate is checked on the GGUF
 
 # optional dry run of the whole pipeline on a tiny random model of the same class (minutes):
 python scripts/make_tiny_e2e.py --general data/general.jsonl          # --arch gemma4 for Gemma
@@ -201,7 +208,7 @@ together: starting one while the other runs is refused with a message.
 ```
 smel/       library: model_io (checkpoint access, model dimensions), moe, quant (int4 + Triton dequant), lora,
             layer_runner (Qwen and Gemma 4 layers, layer-major runner), norm (Triton norms), stream (prefetch),
-            loss (chunked CE),
+            loss (chunked CE), decensor (streaming MPOA abliteration),
             data (chat templates + masks + packing), bottom (layer-by-layer pass of the frozen layers),
             pack (packing + exact merge), gguf_patch, pipeline (config, stores), tiny (test models),
             mixed_experts (hot/cold expert GGUF)

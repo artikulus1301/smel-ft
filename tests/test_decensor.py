@@ -1,0 +1,111 @@
+"""Streaming decensor (MPOA) math and residual collection == Heretic's on tiny models."""
+import torch
+import torch.nn.functional as F
+
+from smel.decensor import (Settings, WeightDistribution, apply_deltas, collect_residual_means, compute_directions,
+                           layer_deltas, mpoa_delta_2d)
+from smel.model_io import Checkpoint, Dims
+from smel.tiny import build_tiny_model, build_tiny_qwen4, save_tiny_checkpoint
+
+DEV = "cuda"
+
+
+def test_mpoa_rank1_zeroes_direction():
+    torch.manual_seed(0)
+    W = torch.randn(32, 16) * 0.3
+    v = F.normalize(torch.randn(32), p=2, dim=0)
+    delta = mpoa_delta_2d(W, v, 1.0, "none", 3)
+    assert delta.shape == W.shape
+    assert (v @ (W + delta)).abs().max().item() < 1e-5
+
+
+def test_mpoa_full_keeps_shape():
+    torch.manual_seed(0)
+    W = torch.randn(24, 12) * 0.3
+    v = F.normalize(torch.randn(24), p=2, dim=0)
+    delta = mpoa_delta_2d(W, v, 0.7, "full", 3)
+    assert delta.shape == W.shape
+    assert torch.isfinite(delta).all()
+
+
+def test_weight_distribution_schedule():
+    wd = WeightDistribution(max_weight=1.0, max_weight_position=3.0, min_weight=0.0, min_weight_distance=3.0)
+    assert wd.weight_at(3) == 1.0
+    assert abs(wd.weight_at(0) - 0.0) < 1e-9
+    assert wd.weight_at(10) == 0.0
+    assert 0.0 < wd.weight_at(1) < 1.0
+
+
+def _hf_residual_means(model, ids_list):
+    d = Dims.from_config(model.config.to_dict())
+    rows = []
+    for ids in ids_list:
+        with torch.no_grad():
+            o = model(input_ids=ids[None], output_hidden_states=True)
+        col = []
+        for h in o.hidden_states:
+            if d.hc_count > 1 and h.shape[-1] == d.hidden * d.hc_count:
+                h = h.unflatten(-1, (d.hc_count, d.hidden)).mean(-2)
+            col.append(h[0, -1, :].float())
+        rows.append(torch.stack(col))
+    return torch.stack(rows).mean(0)
+
+
+def _prompts(n, seed, length=16):
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randint(0, 512, (length,), generator=g).to(DEV) for _ in range(n)]
+
+
+def test_collect_residuals_matches_hf_qwen4(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    prompts = _prompts(4, seed=1)
+    ref = _hf_residual_means(model, prompts)
+    ours = collect_residual_means(ck, prompts, Settings())
+    assert ours.shape == ref.shape and ours.shape[0] == ck.dims.n_layers + 1
+    rel = (ours - ref).abs().max().item() / max(ref.abs().max().item(), 1.0)
+    print("qwen4 residual means rel", rel)
+    assert rel < 1e-1
+
+
+def test_collect_residuals_matches_hf_qwen3(tmp_path):
+    model = build_tiny_model(seed=0, dtype=torch.bfloat16)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q3")))
+    prompts = _prompts(4, seed=2)
+    ref = _hf_residual_means(model, prompts)
+    ours = collect_residual_means(ck, prompts, Settings())
+    rel = (ours - ref).abs().max().item() / max(ref.abs().max().item(), 1.0)
+    print("qwen3.5 residual means rel", rel)
+    assert rel < 1e-1
+
+
+def test_directions_and_layer_deltas_qwen4(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    good = torch.randn(ck.dims.n_layers + 1, ck.dims.hidden)
+    bad = good + torch.randn_like(good) * 0.1
+    v = compute_directions(good, bad, orthogonalize=True)
+    assert v.shape == good.shape
+    assert torch.allclose(v.norm(dim=1), torch.ones_like(v.norm(dim=1)), atol=1e-5)
+
+    # layer 3 is a qwen_sparse_attention layer -> self_attn.o_proj + experts + shared down_proj
+    W = ck.layer(3)
+    deltas = layer_deltas(W, v[3], attn_weight=1.0, mlp_weight=0.5, settings=Settings())
+    assert "self_attn.o_proj.weight" in deltas
+    assert "mlp.experts.down_proj" in deltas
+    assert deltas["mlp.experts.down_proj"].shape == W["mlp.experts.down_proj"].shape
+    assert "mlp.shared_expert.down_proj.weight" in deltas
+    assert torch.isfinite(deltas["self_attn.o_proj.weight"]).all()
+
+
+def test_apply_deltas_zeroes_attn_direction(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    W = {k: v.float() for k, v in ck.layer(3).items()}
+    v = F.normalize(torch.randn(ck.dims.hidden), p=2, dim=0)
+    before = (v @ W["self_attn.o_proj.weight"].float()).abs().max().item()
+    deltas = layer_deltas(W, v, attn_weight=1.0, mlp_weight=0.0, settings=Settings(row_normalization="none"))
+    apply_deltas(W, deltas)
+    after = (v @ W["self_attn.o_proj.weight"].float()).abs().max().item()
+    print(f"attn direction projection: before {before:.4f} after {after:.2e}")
+    assert after < 1e-4 * max(before, 1.0)
