@@ -32,6 +32,9 @@ All notable changes to this project are documented here. The format is based on
   - ARA: `ara_loss` / `ara_optimize` (L-BFGS with strong-Wolfe line search, row-magnitude preservation) and the
     streaming module I/O collection (`collect_module_io` for `o_proj` / `out_proj` and the shared down projection)
     with `ara_layer_deltas`.
+  - `scripts/decensor.py --method {mpoa,ara}` (and `--merge-out`); ARA runs on the streamed module I/O.
+  - `forward_last_logits` + `kl_divergence`: a single-forward KL score per trial (streamable), for schedule search and
+    validation without autoregressive generation.
 - `data`: tool schemas (`tools`) are passed through the chat template in `encode_chat`.
 
 ### Fixed

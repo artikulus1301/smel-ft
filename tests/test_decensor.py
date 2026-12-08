@@ -3,8 +3,8 @@ import torch
 import torch.nn.functional as F
 
 from smel.decensor import (Settings, WeightDistribution, apply_deltas, ara_layer_deltas, ara_loss, ara_optimize,
-                           collect_module_io, collect_residual_means, compute_directions, layer_deltas, merge_deltas,
-                           mpoa_delta_2d)
+                           collect_module_io, collect_residual_means, compute_directions, forward_last_logits,
+                           kl_divergence, layer_deltas, merge_deltas, mpoa_delta_2d)
 from smel.model_io import Checkpoint, Dims
 from smel.tiny import build_tiny_model, build_tiny_qwen4, save_tiny_checkpoint
 
@@ -171,3 +171,18 @@ def test_ara_layer_deltas_qwen4(tmp_path):
     assert "self_attn.o_proj.weight" in deltas
     assert deltas["self_attn.o_proj.weight"].shape == W["self_attn.o_proj.weight"].shape
     assert torch.isfinite(deltas["self_attn.o_proj.weight"]).all()
+
+
+def test_forward_last_logits_and_kl(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    prompts = _prompts(3, seed=8)
+    base = forward_last_logits(ck, prompts)
+    assert base.shape[0] == 3
+    assert kl_divergence(base, base) == 0.0
+    l, name = 3, "self_attn.o_proj.weight"
+    delta = torch.randn_like(ck.get(ck.full_name(l, name)).float()) * 1e-2
+    new = forward_last_logits(ck, prompts, deltas={f"L{l:02d}.{name}": delta})
+    k = kl_divergence(base, new)
+    print(f"KL(base||decensored) {k:.3e}")
+    assert k > 0.0 and torch.isfinite(new).all()

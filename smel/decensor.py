@@ -353,3 +353,49 @@ def ara_layer_deltas(W, good_io, bad_io, rank, **kw):
         A, B = ara_optimize(W[name], gin, gout, bin_, bout, rank, **kw)
         out[name] = (B @ A).float()
     return out
+
+
+@torch.no_grad()
+def forward_last_logits(ck, prompts, deltas=None, mixer=None, lm_head=None):
+    """Last-token logits for each prompt, optionally with decensor deltas applied per layer (deltas keyed
+    `L{l}.{name}`). Layer-major; each layer's weights are read fresh so deltas never accumulate. Returns [P, V]."""
+    from .stream import CheckpointSource
+    d = ck.dims
+    dev = "cuda"
+    if mixer is None and d.arch == "qwen4":
+        mixer = ck.final_mixer()
+    mw = {k: v.to(dev) for k, v in mixer.items()} if mixer else None
+    wl = (lm_head if lm_head is not None else ck.get(ck.lm_head_name())).to(dev).float()
+    fn = ck.final_norm()
+    fn = fn.to(dev) if fn is not None else None
+    per_layer = {}
+    for key, dv in (deltas or {}).items():
+        head, name = key.split(".", 1)
+        per_layer.setdefault(int(head[1:]), []).append((name, dv))
+    src = CheckpointSource(ck, dev)
+    outs = []
+    try:
+        for ids in prompts:
+            ids = ids.to(dev)
+            emb = ck.embed(ids.cpu()).to(dev)
+            h = torch.cat([emb] * d.hc_count, dim=-1) if d.hc_count > 1 else emb
+            ctx = make_ctx([ids.shape[0]], d, dev, torch.bfloat16, ids=ids)
+            for l in range(d.n_layers):
+                LW = src.get(l)
+                for name, dv in per_layer.get(l, ()):
+                    LW.W[name] = LW.W[name] + dv.to(LW.W[name].dtype).to(dev)
+                h = layer_forward(h, LW, d, ctx)
+            hn = (gated_residual(h, mw, "hyper_connection_mixer", d, use_combine=False) if d.arch == "qwen4"
+                  else rmsnorm(h, fn, d.eps, d.norm_plus_one))
+            outs.append(hn[-1].float() @ wl.T)
+    finally:
+        src.close()
+    return torch.stack(outs)
+
+
+def kl_divergence(base_logits, new_logits, mask=None):
+    """Mean KL(base || new) over the prompts (float64)."""
+    lp = torch.log_softmax(base_logits.double(), dim=-1)
+    lq = torch.log_softmax(new_logits.double(), dim=-1)
+    kl = (lp.exp() * (lp - lq)).sum(-1)
+    return float(kl.mean() if mask is None else kl[mask].mean())
