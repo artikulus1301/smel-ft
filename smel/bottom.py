@@ -14,6 +14,7 @@ import torch
 from .layer_runner import layer_forward, make_ctx
 from .model_io import Checkpoint
 from .pipeline import HiddenStore, mb_rows, microbatches, response_mask
+from .ple_hot import PleHot, build_ple_hot
 from .stream import CheckpointSource
 
 
@@ -61,6 +62,23 @@ def run_bottom(cfg, sets: dict, stop_layer: int, out_dir: str, save_at=(), stats
     ck = Checkpoint(cfg["paths"]["model_dir"])
     d = ck.dims
     os.makedirs(out_dir, exist_ok=True)
+
+    # Qwen4 PLE: read only the n-gram rows the corpus hashes to (never the whole table). Built once, cached on disk.
+    ple_hot = {}
+    if d.ple_layer_ids:
+        ple_layers = [i - 1 for i in d.ple_layer_ids]
+        token_seqs = [torch.from_numpy(ts.ids.astype(np.int64)) for (ts, _idx) in sets.values()]
+        for l in ple_layers:
+            p = os.path.join(out_dir, f"ple_hot_{l}.safetensors")
+            if os.path.exists(p):
+                ple_hot[l] = PleHot.load(p, ck=ck)
+        if len(ple_hot) < len(ple_layers):
+            built = build_ple_hot(ck, token_seqs, ple_layers)
+            for l, h in built.items():
+                if l not in ple_hot:
+                    h.save(os.path.join(out_dir, f"ple_hot_{l}.safetensors"))
+                    ple_hot[l] = h
+
     state_path = os.path.join(out_dir, "state.json")
     stats = {n: RouterStats(d.n_layers, d.n_experts) for n in stats_sets} if stats_sets else None
     H, mbs = {}, {}  # hidden states of every set live in RAM (bf16, ~4 KB/token)
@@ -98,7 +116,7 @@ def run_bottom(cfg, sets: dict, stop_layer: int, out_dir: str, save_at=(), stats
         del hs
         os.replace(path + ".tmp.npy", path)
 
-    src = CheckpointSource(ck, "cuda")
+    src = CheckpointSource(ck, "cuda", ple_hot=ple_hot)
     t_all = time.perf_counter()
     for l in range(start, stop_layer):
         if l in save_at:
@@ -125,7 +143,8 @@ def run_bottom(cfg, sets: dict, stop_layer: int, out_dir: str, save_at=(), stats
                 rows_t = torch.from_numpy(rows)
                 h = H[name][rows_t].cuda(non_blocking=True)
                 ctx = make_ctx([ts.lengths[i] for i in mb], d, "cuda", torch.bfloat16,
-                               ids=torch.from_numpy(ts.ids[rows].astype(np.int64)).cuda())
+                               ids=torch.from_numpy(ts.ids[rows].astype(np.int64)).cuda(),
+                               ple_hot=ple_hot.get(l))
                 cb = None
                 if in_stats is not None:
                     m_all = torch.from_numpy(in_stats[rows]).cuda()

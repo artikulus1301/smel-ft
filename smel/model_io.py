@@ -243,6 +243,15 @@ class _Shard:
         out = [torch.frombuffer(self._read(a + int(r) * per, per), dtype=dt).reshape(m["shape"][1:]) for r in rows]
         return torch.stack(out)
 
+    def get_range(self, name, start, end):
+        """A contiguous row range [start, end) read in a single seek/read (used for the coalesced PLE hot rows)."""
+        m = self.hdr[name]
+        a, b = m["data_offsets"]
+        dt = _ST_DTYPES[m["dtype"]]
+        per = (b - a) // m["shape"][0]
+        return torch.frombuffer(self._read(a + int(start) * per, (int(end) - int(start)) * per),
+                                dtype=dt).reshape(int(end) - int(start), *m["shape"][1:])
+
 
 class Checkpoint:
     """Read-only view of a (possibly sharded) safetensors checkpoint. Tensors are read lazily, one at a time."""
@@ -293,6 +302,10 @@ class Checkpoint:
     def get_rows(self, name: str, rows) -> torch.Tensor:
         """Read only the given indices along dim 0 (e.g. a few experts of a fused 3D tensor)."""
         return self._h(self.weight_map[name]).get_rows(name, rows)
+
+    def get_range(self, name: str, start: int, end: int) -> torch.Tensor:
+        """Read a contiguous row range [start, end) along dim 0 in a single read."""
+        return self._h(self.weight_map[name]).get_range(name, start, end)
 
     def layer_names(self, l: int):
         p = f"{self.prefix}layers.{l}."

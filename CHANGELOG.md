@@ -36,6 +36,10 @@ All notable changes to this project are documented here. The format is based on
   - `forward_last_logits` + `kl_divergence`: a single-forward KL score per trial (streamable), for schedule search and
     validation without autoregressive generation.
 - `data`: tool schemas (`tools`) are passed through the chat template in `encode_chat`.
+- **Qwen4 PLE hot rows.** `smel/ple_hot.py` reads only the n-gram table rows the corpus hashes to (coalesced
+  `Checkpoint.get_range`), with `PleHot.gather` (searchsorted + gather-on-miss fallback). `CheckpointSource(ple_hot=...)`
+  skips streaming the full table and `run_bottom` builds/caches the store from all token sets. Tests:
+  `tests/test_ple_hot.py` (parity with the full path, packing, save/load); docs in `docs/qwen4.md`.
 
 ### Fixed
 

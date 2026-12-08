@@ -40,7 +40,23 @@ shared with `qwen3_5_moe`.
 - Everything else (probe, select, cache, pack, train, merge, export) is unchanged; `model_dir` points at the bf16
   safetensors.
 
-## Tests (`tests/test_qwen4.py`, `tests/test_qwen4_extra.py`)
+## PLE hot rows (default for probe/cache)
+
+The n-gram embedding table is enormous, so it is never read whole. `smel/ple_hot.py`:
+
+- `build_ple_hot(ck, token_seqs, layer_ids)` computes the corpus n-gram ids with the model's own arithmetic
+  (`_ngram_ids`), deduplicates/sorts them, and reads **only those rows** via `Checkpoint.get_range` (one read per
+  contiguous run) into a compact `PleHot` `[M, head_dim]`.
+- `PleHot.gather` maps per-token ids with `searchsorted` and gathers the compact rows; ids not in the corpus (e.g. a
+  new evaluation prompt) fall back to `Checkpoint.get_rows` and are cached ("gather on miss").
+- `CheckpointSource(ple_hot=...)` skips streaming `ple.ple_embedding.ngram_embedding.weight`; `run_bottom` builds the
+  store from all token sets, caches it to `out_dir/ple_hot_{l}.safetensors`, and passes it through the seq context so
+  the layer forward uses the hot path.
+
+On a tiny corpus this reads ~8% of the table; the tests check exact parity with the full path (hits and misses),
+layer forward + packing, and save/load.
+
+## Tests (`tests/test_qwen4.py`, `tests/test_qwen4_extra.py`, `tests/test_ple_hot.py`)
 
 Exactness against `transformers` on a tiny random model of the same class (fp32 unless noted):
 
@@ -61,6 +77,7 @@ Exactness against `transformers` on a tiny random model of the same class (fp32 
 ## Known limits
 
 - The QSA indexer selection for sequences longer than `indexer_budget` is not implemented (the fast path covers the
-  2048-token training window).
-- The full PLE n-gram table (~tens of GB) is read per layer like other weights; it is not specially cached.
+  2048-token training window). Step 2 ports the real indexer.
 - PLE-aware GGUF export of a decensored model is part of the export phase, not the layer support.
+- PLE key/value precompute (step 1) is not done yet: the PLE layer recomputes key/value from the hot embeddings each
+  pass; only the embedding lookup is optimized so far.

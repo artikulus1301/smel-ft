@@ -118,14 +118,17 @@ class CheckpointSource(_StreamingSource):
     """Layers straight from the original safetensors (bf16). Used by probe/cache and tests."""
 
     def __init__(self, ckpt: Checkpoint, device="cuda", dtype=torch.bfloat16, selection=None, resident=False,
-                 group=32, frozen="bf16", quant_group=64):
+                 group=32, frozen="bf16", quant_group=64, ple_hot=None):
         super().__init__(device, resident)
         self.ckpt, self.dtype, self.selection = ckpt, dtype, selection or {}
         self.group, self.frozen, self.quant_group = group, frozen, quant_group
         self.d: Dims = ckpt.dims
+        self.ple_hot = ple_hot or {}           # {layer: PleHot}; those layers skip streaming the big n-gram table
 
     def _cpu(self, l):
         t = self.ckpt.layer(l)
+        if l in self.ple_hot:                  # PLE is served from the compact hot rows instead of the full table
+            t.pop("ple.ple_embedding.ngram_embedding.weight", None)
         if self.frozen == "int4":
             from .pack import pack_layer
             return pack_layer(t, self.selection.get(l), self.quant_group, self.dtype)

@@ -66,6 +66,7 @@ class SeqCtx:
     sin_g: torch.Tensor | None = None
     sliding_mask: torch.Tensor | None = None
     ids: torch.Tensor | None = None  # packed token ids (qwen4 PLE needs the raw ids)
+    ple_hot: object | None = None    # qwen4 PLE hot-rows store (compact n-gram table + checkpoint fallback on miss)
 
     @property
     def T(self):
@@ -78,7 +79,7 @@ def _cos_sin(pos, inv_freq, dtype):
     return emb.cos().to(dtype), emb.sin().to(dtype)
 
 
-def make_ctx(lens, d: Dims, device, dtype, ids=None) -> SeqCtx:
+def make_ctx(lens, d: Dims, device, dtype, ids=None, ple_hot=None) -> SeqCtx:
     lens = [int(x) for x in lens]
     cu = torch.tensor([0] + lens, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
     pos = torch.cat([torch.arange(n, device=device) for n in lens])
@@ -91,7 +92,7 @@ def make_ctx(lens, d: Dims, device, dtype, ids=None) -> SeqCtx:
         seg = torch.repeat_interleave(torch.arange(len(lens), device=device), torch.tensor(lens, device=device))
         causal = torch.ones(T, T, dtype=torch.bool, device=device).tril_()
         mask = causal & (seg[:, None] == seg[None, :])
-    ctx = SeqCtx(lens, cu, pos, cos, sin, mask, ids=ids)
+    ctx = SeqCtx(lens, cu, pos, cos, sin, mask, ids=ids, ple_hot=ple_hot)
     if d.arch == "gemma4":
         # global layers: "proportional" RoPE - the first global_rotary_dim/2 frequencies use the full head dim in
         # the exponent, the rest are 0 (cos 1, sin 0: those dims are not rotated)
@@ -314,8 +315,8 @@ def _shift_right_ignore_eos(hist, shift, eos):
     return torch.where(valid, shifted, torch.full_like(hist, eos))
 
 
-def _ngram_embedding(ids, W, d: Dims):
-    """Concatenated hashed n-gram embeddings for one sequence: [T, ple_embed_dim]."""
+def _ngram_ids(ids, W, d: Dims):
+    """Hashed n-gram ids for one sequence: [T, (ngram_size-1) * heads_per_ngram] int64."""
     p = "ple.ple_embedding."
     ids = ids.to(torch.long)
     T = ids.shape[0]
@@ -334,7 +335,16 @@ def _ngram_embedding(ids, W, d: Dims):
             mixed = torch.bitwise_xor(mixed, shifted[pos] * mult[pos])
         ngram_ids = torch.remainder(mixed.unsqueeze(-1), sizes[start:end].view(1, -1)) + offs[start:end].view(1, -1)
         blocks.append(ngram_ids)
-    ngram_ids = torch.cat(blocks, dim=-1)[-T:]
+    return torch.cat(blocks, dim=-1)[-T:]
+
+
+def _ngram_embedding(ids, W, d: Dims, hot=None):
+    """Concatenated hashed n-gram embeddings for one sequence: [T, ple_embed_dim]. With `hot` the big n-gram table
+    is replaced by the compact hot-rows store (gather with a checkpoint fallback on miss)."""
+    p = "ple.ple_embedding."
+    ngram_ids = _ngram_ids(ids, W, d)
+    if hot is not None:
+        return hot.gather(ngram_ids).flatten(-2)
     return F.embedding(ngram_ids, W[p + "ngram_embedding.weight"]).flatten(-2)
 
 
@@ -347,10 +357,10 @@ def _ple_short_conv(x, w, d: Dims):
     return F.silu(xt).squeeze(0).transpose(0, 1)
 
 
-def _ple_one(hyper, ids, W, d: Dims):
+def _ple_one(hyper, ids, W, d: Dims, hot=None):
     p = "ple."
     hc, H = d.hc_count, d.hidden
-    emb = _ngram_embedding(ids, W, d)
+    emb = _ngram_embedding(ids, W, d, hot)
     key = rmsnorm_grouped(F.linear(emb, W[p + "key_proj.weight"]), W[p + "norm_key.weight"], d.eps, H)
     value = F.linear(emb, W[p + "value_proj.weight"])
     query = rmsnorm_grouped(hyper, W[p + "norm_query.weight"], d.eps, H)
@@ -363,12 +373,12 @@ def _ple_one(hyper, ids, W, d: Dims):
     return flat + _ple_short_conv(normed, W[p + "conv1d.weight"], d)
 
 
-def _ple_packed(hyper, ids, W, d: Dims, ctx: SeqCtx):
+def _ple_packed(hyper, ids, W, d: Dims, ctx: SeqCtx, hot=None):
     """PLE output for a packed stream, resetting the n-gram context / conv at every sequence boundary."""
     out = torch.empty_like(hyper)
     s = 0
     for n in ctx.lens:
-        out[s:s + n] = _ple_one(hyper[s:s + n], ids[s:s + n], W, d)
+        out[s:s + n] = _ple_one(hyper[s:s + n], ids[s:s + n], W, d, hot)
         s += n
     return out
 
@@ -382,7 +392,7 @@ def layer_forward_qwen4(h, LW, d: Dims, ctx: SeqCtx, lora_layer=None, stats=None
     if (LW.idx + 1) in d.ple_layer_ids:
         if ctx.ids is None:
             raise ValueError("qwen4 PLE layer needs ctx.ids (raw token ids)")
-        h = h + _ple_packed(h, ctx.ids, W, d, ctx)
+        h = h + _ple_packed(h, ctx.ids, W, d, ctx, getattr(ctx, "ple_hot", None))
     if LW.ltype == "qwen_sparse_attention" and d.indexer_budget and max(ctx.lens) > d.indexer_budget:
         raise NotImplementedError(
             f"Qwen4 QSA indexer selection for sequences longer than indexer_budget={d.indexer_budget} is not "
