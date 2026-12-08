@@ -75,10 +75,11 @@ def assistant_spans(text: str, think_in_loss: bool = False, spec: ChatSpec = QWE
     return spans
 
 
-def encode_chat(tok, messages, think_in_loss=False, max_len=None):
-    """Returns (ids int32 [T], targets int32 [T]) where targets[t] = ids[t+1] if token t+1 is supervised else -100."""
+def encode_chat(tok, messages, think_in_loss=False, max_len=None, tools=None):
+    """Returns (ids int32 [T], targets int32 [T]) where targets[t] = ids[t+1] if token t+1 is supervised else -100.
+    tools: function schemas of a tool-calling dialog; they are part of the prompt, so they must match inference."""
     spec = chat_spec(tok)
-    text = add_empty_think(tok.apply_chat_template(messages, tokenize=False), spec)
+    text = add_empty_think(tok.apply_chat_template(messages, tools=tools, tokenize=False), spec)
     enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
     ids = np.asarray(enc["input_ids"], dtype=np.int32)
     offs = enc["offset_mapping"]

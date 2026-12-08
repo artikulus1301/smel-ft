@@ -101,7 +101,7 @@ def tokenize_rows(tok, rows, split_labels, think_in_loss, max_len):
     for r in rows:
         msgs, is_chat = _rows_to_messages(r)
         if is_chat:
-            ids, tgt = encode_chat(tok, msgs, think_in_loss, max_len)
+            ids, tgt = encode_chat(tok, msgs, think_in_loss, max_len, tools=r.get("tools"))
         else:
             ids = np.asarray(tok(msgs, add_special_tokens=False)["input_ids"][:max_len], dtype=np.int32)
             tgt = np.full(len(ids), -100, dtype=np.int32)
