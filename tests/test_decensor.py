@@ -199,3 +199,24 @@ def test_forward_logits_no_delta_accumulation(tmp_path):
     two = forward_last_logits(ck, [p, p], deltas=d)   # cached layer must get the delta once, not per prompt
     assert torch.allclose(two[0], two[1], atol=1e-6)
     assert torch.allclose(one, two[0], atol=1e-5)
+
+
+def test_expert_io_and_ara(tmp_path):
+    model = build_tiny_qwen4(seed=0, dtype=torch.bfloat16, ple=True)
+    ck = Checkpoint(save_tiny_checkpoint(model, str(tmp_path / "q4")))
+    io = collect_module_io(ck, _prompts(3, seed=10))
+    layers = [l for l in range(ck.dims.n_layers) if "mlp.experts.down_proj" in io[l]]
+    assert layers
+    l = layers[0]
+    ex = io[l]["mlp.experts.down_proj"]
+    e = next(iter(ex))
+    W = ck.layer(l)["mlp.experts.down_proj"].float()
+    gin, gout = ex[e]
+    err = (gout - gin @ W[e].T).abs().max().item()
+    print("expert down_proj I/O consistency", err)
+    assert err < 1e-2
+    bad = collect_module_io(ck, _prompts(3, seed=11))
+    deltas = ara_layer_deltas(ck.layer(l), io[l], bad[l], rank=4, n_steps=2)
+    assert "mlp.experts.down_proj" in deltas
+    assert deltas["mlp.experts.down_proj"].shape == W.shape
+    assert torch.isfinite(deltas["mlp.experts.down_proj"]).all()

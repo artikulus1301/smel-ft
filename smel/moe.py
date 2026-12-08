@@ -260,6 +260,9 @@ def routed_experts(x2d, topv, topi, ex: LayerExperts, lora=None):
 def moe_forward(x2d, W, ex: LayerExperts, top_k: int, lora_layer=None, stats=None, cap=None):
     """x2d [N, H] (already post-attention-normed). W holds router / shared expert tensors of the layer."""
     probs, topv, topi = route(x2d, W["mlp.gate.weight"], top_k)
+    if cap is not None:
+        cap["mlp.x_last"] = x2d[-1].detach().float().cpu()
+        cap["mlp.topi_last"] = topi[-1].detach().cpu()
     if stats is not None:
         stats(probs, topv, topi)
     lora_ex = lora_layer.experts if lora_layer is not None else None

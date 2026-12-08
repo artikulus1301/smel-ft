@@ -30,8 +30,8 @@ All notable changes to this project are documented here. The format is based on
   - `merge_deltas` writes a decensored model copy (`W + delta`, shard-aware, unchanged shards are hard-linked);
     `scripts/decensor.py --merge-out/--verify`.
   - ARA: `ara_loss` / `ara_optimize` (L-BFGS with strong-Wolfe line search, row-magnitude preservation) and the
-    streaming module I/O collection (`collect_module_io` for `o_proj` / `out_proj` and the shared down projection)
-    with `ara_layer_deltas`.
+    streaming module I/O collection (`collect_module_io` for `o_proj` / `out_proj`, the shared down projection and
+    the routed experts' down projection at the last token) with `ara_layer_deltas`.
   - `scripts/decensor.py --method {mpoa,ara}` (and `--merge-out`); ARA runs on the streamed module I/O.
   - `forward_last_logits` + `kl_divergence`: a single-forward KL score per trial (streamable), for schedule search and
     validation without autoregressive generation.
